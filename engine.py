@@ -900,7 +900,9 @@ class Engine:
         activity = self.ledger.setdefault("activity", {})
         # keep window spans BOTH mined-ore days and activity days: a day can
         # have logged time-in-state without a single mining event (all idle)
-        all_days = set(days) | set(activity)
+        # Combat days count too: a day can have fought without a single ore
+        # mined, and pruning it as "not a mining day" would erase the record.
+        all_days = set(days) | set(activity) | set(self.ledger.get("combat", {}))
         keep = set(sorted(all_days)[-400:])   # ~13 months of history
         for old in [d for d in days if d not in keep]:
             days.pop(old, None)
@@ -937,7 +939,9 @@ class Engine:
         ts = LINE_RE.match(line)
         day = "unknown"
         if ts:
-            day = ts.group("ts").replace(".", "-")[:10]
+            # Same key format as the mining ledger ("2026.12.10"), or save_ledger
+            # prunes every combat day as if it were ancient history.
+            day = ts.group("ts")[:10]
         per_day = self.ledger["combat"].setdefault(day, {})
         per_char = per_day.setdefault(character, {"out": {}, "in": {}})
         side = per_char.setdefault(direction, {})
