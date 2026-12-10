@@ -27,7 +27,9 @@ import time
 import urllib.error
 import urllib.request
 
-log = logging.getLogger(__name__)
+# The app configures loggers under "orewatcher.*"; a bare module
+# logger would stay silent and make a broken wire look like a quiet one.
+log = logging.getLogger("orewatcher.forward")
 
 MAX_QUEUE = 5000          # lines; beyond this the oldest are dropped
 BATCH = 250               # lines per POST

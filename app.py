@@ -232,6 +232,10 @@ DEFAULT_SETTINGS = {
     "rearm_margin_pct": 5.0,
     "default_capacity": 180000.0,
     "poll_seconds": 2,
+    # Optional wire to a collector (eve-strait). Empty means the watcher stays
+    # entirely local, which is its default promise.
+    "forward_url": "",
+    "forward_token": "",
     "lookback_hours": 24,
     "always_on_top": False,
     "privacy_mode": False,   # hide folder path + anonymize names (for sharing)
@@ -2645,12 +2649,12 @@ class MainWindow(QMainWindow):
         # Absent or empty means the watcher stays entirely local, which is its
         # default and its promise in the README.
         self.forwarder = None
-        forward_url = str(self.settings.get("forward_url") or "").strip()
+        forward_url = str(self.settings.data.get("forward_url") or "").strip()
         if forward_url:
             from forward import Forwarder
 
             self.forwarder = Forwarder(
-                forward_url, str(self.settings.get("forward_token") or "") or None
+                forward_url, str(self.settings.data.get("forward_token") or "") or None
             ).start()
             self.engine.forwarder = self.forwarder
         # Crit rate per pilot, from a second cursor over the same logs (the
