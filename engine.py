@@ -1146,6 +1146,12 @@ class Engine:
                 line_no = lf.first_line_no + i
                 ev = self._parse_line(name, ln)
                 if ev is None:
+                    # Damage lines are data, not alerts: they must travel even
+                    # when combat alerts are switched off, because the collector
+                    # builds a ledger from them. Everything else unparsed stays
+                    # local.
+                    if self.forwarder is not None and "(combat)" in ln:
+                        self.forwarder.push(name, fname, line_no, ln)
                     continue
                 if self.forwarder is not None:
                     # The raw line, not the parsed event: the collector owns
