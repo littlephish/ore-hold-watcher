@@ -166,6 +166,17 @@ DRONE_STOP_RE = re.compile(
     r"^(?P<module>.+?)\s+deactivates as it finds the resource",
     re.IGNORECASE)
 
+# --- crystal destroyed (volatility) ---
+# "Modulated Strip Miner II deactivates due to the destruction of the
+#  Ubiquitous Moon Mining Crystal Type A II it was fitted with."
+# The only observed signal that a crystal is gone: the client shows no wear
+# and no warning, and the module stays offline until a crystal is reloaded
+# and the module reactivated. Verified against 2026.12.08-09 logs.
+CRYSTAL_BROKEN_RE = re.compile(
+    r"^(?P<module>.+?)\s+deactivates due to the destruction of the\s+"
+    r"(?P<crystal>.+?)\s+it was fitted with",
+    re.IGNORECASE)
+
 # --- combat (being attacked) ---
 # Incoming damage after tag-strip: "287 from Attacker - Smashes"
 COMBAT_DMG_RE = re.compile(
@@ -216,6 +227,14 @@ class DroneStopEvent:
     character: str
     ts: str
     module: str = ""         # what shut off: "Mining Drone I", "ORE Ice Harvester"
+
+
+@dataclass
+class CrystalBrokenEvent:
+    character: str
+    ts: str
+    module: str = ""         # "Modulated Strip Miner II"
+    crystal: str = ""        # "Ubiquitous Moon Mining Crystal Type A II"
 
 
 @dataclass
@@ -653,6 +672,10 @@ class Engine:
                  sde_paths: list[Path] | None = None):
         self.log_dir = Path(log_dir)
         self.state_path = Path(state_path)
+        # Set by app.py when a collector is configured: every line that parses
+        # into an event is also queued for forwarding, raw. None by default, so
+        # the engine keeps working with no network at all.
+        self.forwarder = None
         self.lookback_hours = lookback_hours
         self.default_capacity = default_capacity
         # True = user moves compressed ore out of the ore hold (fleet hangar,
@@ -1124,6 +1147,10 @@ class Engine:
                 ev = self._parse_line(name, ln)
                 if ev is None:
                     continue
+                if self.forwarder is not None:
+                    # The raw line, not the parsed event: the collector owns
+                    # what a line means, and it may know more than we do.
+                    self.forwarder.push(name, fname, line_no, ln)
                 # Rock depletion runs BEFORE the hold anchor filter below:
                 # the anchor is about cargo, and a calibration newer than the
                 # scan must not silently freeze the countdown. _apply_depletion
@@ -1238,6 +1265,15 @@ class Engine:
         low = msg.lower()
         if channel == "notify" and any(k in low for k in HOLD_FULL_MARKERS):
             return HoldFullEvent(character=character, ts=m.group("ts"))
+        # Before the drone branch: a crystal break matters even when drone
+        # alerts are switched off.
+        if channel == "notify":
+            xm = CRYSTAL_BROKEN_RE.search(msg)
+            if xm:
+                return CrystalBrokenEvent(
+                    character=character, ts=m.group("ts"),
+                    module=xm.group("module").strip(),
+                    crystal=xm.group("crystal").strip())
         if channel == "notify" and self.drone_enabled:
             dm = DRONE_STOP_RE.search(msg)
             if dm:

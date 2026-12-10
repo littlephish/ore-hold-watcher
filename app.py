@@ -44,7 +44,9 @@ from PySide6.QtWidgets import (QApplication, QComboBox, QDialog,
                                QVBoxLayout, QWidget, QCheckBox)
 
 from engine import (Engine, MiningEvent, HoldFullEvent, UnknownOreEvent,
-                    CombatEvent, DroneStopEvent, fastest_rock, ts_to_epoch)
+                    CombatEvent, DroneStopEvent, CrystalBrokenEvent,
+                    fastest_rock, ts_to_epoch)
+from critstats import CritCounter
 from scan import parse_scan
 from sde import update_catalog
 
@@ -1190,6 +1192,31 @@ class CharRow(QWidget):
         self.arm.setToolTip("Idle-alert status: armed = watching for a stop "
                             "in ore ticks; idle = ticks stopped (alert "
                             "sent); standby = no live ticks yet")
+        # Crit rate: critical successes / laser cycles, today, this pilot.
+        # Sits next to the armed chip because both answer "is the session
+        # actually working" - one for the hull, one for the crystals.
+        self.crit = QLabel("")
+        self.crit.setStyleSheet("color: #949ba4; font-size: 11px;")
+        self.crit.setToolTip("Today: critical mining successes / laser "
+                             "cycles, drone ticks excluded")
+        self.crit.setVisible(False)
+        # Residue: ore that left the asteroid and never reached the hold. Same
+        # source as the crit rate, so the row answers "what am I actually
+        # getting paid for" in two numbers instead of one.
+        self.waste = QLabel("")
+        self.waste.setStyleSheet("color: #949ba4; font-size: 11px;")
+        self.waste.setToolTip("Today: residue as a share of everything "
+                              "extracted (volume, not line count)")
+        self.waste.setVisible(False)
+        # Crystal state: the gamelog only ever reports a crystal BREAKING -
+        # there is no line for a reload (checked: no 'loaded', no 'activate'
+        # event, ever). So the only honest indicator is "N dead until you
+        # say otherwise": it appears on the break and clears on a click.
+        self.crystal = QLabel("")
+        self.crystal.setOpenExternalLinks(False)
+        self.crystal.setVisible(False)
+        self.crystal.linkActivated.connect(
+            lambda *_: self.main.clear_crystal(self.name))
         self.bump = QLabel('<a href="#" style="color:#f0b232;">⤴ resize</a>')
         self.bump.setToolTip("This hold ran past its configured capacity - "
                              "click to bump it to a larger ship size")
@@ -1202,6 +1229,23 @@ class CharRow(QWidget):
         self.bar.setRange(0, 1000)
         self.bar.setTextVisible(False)
         self.bar.setFixedHeight(8)
+        # Reset button, right of the fill bar. The engine can only detect a
+        # hold emptying when the pilot compresses or the client closes; ore
+        # traded to an Orca leaves no volume anywhere in the gamelog, so the
+        # one-click reset has to live next to the gauge it zeroes.
+        self.btn_reset = QPushButton("\u21ba")
+        self.btn_reset.setFixedSize(18, 18)
+        self.btn_reset.setFlat(True)
+        self.btn_reset.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_reset.setToolTip(
+            "Reset (hold emptied) \u2014 zero this pilot's estimated fill, "
+            "without touching the others")
+        self.btn_reset.setStyleSheet(
+            "QPushButton { border: none; padding: 0; color: #949ba4; "
+            "font-size: 13px; background: transparent; } "
+            "QPushButton:hover { color: #ffffff; }")
+        self.btn_reset.clicked.connect(
+            lambda: self.main.reset_char(self.name))
 
         top = QHBoxLayout()
         top.setContentsMargins(0, 0, 0, 0)
@@ -1209,6 +1253,9 @@ class CharRow(QWidget):
         top.addWidget(self.chip)
         top.addWidget(self.lbl)
         top.addWidget(self.arm)
+        top.addWidget(self.crit)
+        top.addWidget(self.waste)
+        top.addWidget(self.crystal)
         top.addStretch(1)
         top.addWidget(self.bump)
         top.addWidget(self.amount)
@@ -1217,7 +1264,12 @@ class CharRow(QWidget):
         lay.setContentsMargins(10, 8, 10, 8)
         lay.setSpacing(4)
         lay.addLayout(top)
-        lay.addWidget(self.bar)
+        bar_row = QHBoxLayout()
+        bar_row.setContentsMargins(0, 0, 0, 0)
+        bar_row.setSpacing(4)
+        bar_row.addWidget(self.bar, 1)
+        bar_row.addWidget(self.btn_reset, 0)
+        lay.addLayout(bar_row)
         # Rock countdown: the row's answer to the tray gauge's inner ring.
         # Same blue, same anchor as the fill bar above it, opposite direction -
         # it starts full when the scan lands and drains back to the left edge.
@@ -1292,7 +1344,9 @@ class CharRow(QWidget):
     }
 
     def update_state(self, est: float, cap: float, eta_s: float | None = None,
-                     arm_state: str | None = None):
+                     arm_state: str | None = None,
+                     crit: dict | None = None,
+                     crystal: dict | None = None):
         pct = 100.0 * est / cap if cap else 0.0
         col = fill_color(pct)
         self.dot.setStyleSheet(f"color: {col}; font-size: 14px;")
@@ -1306,9 +1360,40 @@ class CharRow(QWidget):
             self.arm.setVisible(True)
         else:
             self.arm.setVisible(False)
-        txt = f"~{est:,.0f} / {cap:,.0f} m³"
+        if crit and crit.get("cycles"):
+            self.crit.setText(f"✦{crit['rate']:.1f}%")
+            self.crit.setToolTip(
+                f"{crit['crits']} critical successes / {crit['cycles']} "
+                f"laser cycles ({crit['day']})\n"
+                f"{crit['drones']} drone ticks excluded")
+            self.crit.setVisible(True)
+        else:
+            self.crit.setVisible(False)
+        if crit and crit.get("res_ticks"):
+            self.waste.setText(f"🪨{crit['waste']:.1f}%")
+            self.waste.setToolTip(
+                f"Residue today: {crit['res_ticks']} ticks, "
+                f"{crit['res_units']:,} units lost\n"
+                f"{crit['waste']:.1f}% of everything extracted\n"
+                f"lasers alone: {crit['waste_laser']:.1f}%")
+            self.waste.setVisible(True)
+        else:
+            self.waste.setVisible(False)
+        if crystal and crystal.get("n"):
+            n = crystal["n"]
+            self.crystal.setText(
+                f'<a href="#" style="color: #f0b232; '
+                f'text-decoration: none;">💎 {n} dead</a>')
+            self.crystal.setToolTip(
+                f"{n} crystal(s) destroyed since you last cleared this\n"
+                f"last: {crystal.get('ts','')} - {crystal.get('crystal','')}\n"
+                "Click to clear (reload done)")
+            self.crystal.setVisible(True)
+        else:
+            self.crystal.setVisible(False)
+        txt = f"~{est:,.0f}/{cap:,.0f} m³"
         if eta_s is not None:
-            txt += f"  ·  ⏳ {fmt_eta(eta_s)}"
+            txt += f" · {fmt_eta(eta_s)}"
         self.amount.setText(txt)
         # nudge: show "resize" only while the hold is over capacity BUT still
         # within the ship class's max-skill size - past that it's estimate
@@ -1629,11 +1714,41 @@ class LedgerDialog(DarkDialog):
         act_note.setStyleSheet("color: #949ba4;")
         aclay.addWidget(act_note)
 
+        # Crit & waste tab: the only numbers in this dialog that are NOT
+        # banked in ledger.json - they are recomputed from that day's logs,
+        # so they only exist for as long as the files do.
+        cw_tab = QWidget()
+        cl = QVBoxLayout(cw_tab)
+        crow = QHBoxLayout()
+        crow.addWidget(QLabel("Day (EVE/UTC):"))
+        self.cw_day = QComboBox()
+        for d in sorted(main.engine.ledger["days"], reverse=True):
+            self.cw_day.addItem(d)
+        crow.addWidget(self.cw_day, 1)
+        cl.addLayout(crow)
+        self.cw_tree = QTreeWidget()
+        self.cw_tree.setColumnCount(6)
+        self.cw_tree.setHeaderLabels(["Character", "Laser cycles", "Crits",
+                                      "Crit %", "Residue units", "Waste %"])
+        self.cw_tree.setRootIsDecorated(False)
+        cl.addWidget(self.cw_tree, 1)
+        cw_note = QLabel(
+            "Recomputed from the gamelogs of that day, so these columns "
+            "disappear once the log files age out. Drone ticks are excluded "
+            "from the crit rate; waste is residue as a share of everything "
+            "extracted (volume).")
+        cw_note.setWordWrap(True)
+        cw_note.setStyleSheet("color: #949ba4;")
+        cl.addWidget(cw_note)
+        self.cw_day.currentTextChanged.connect(
+            lambda *_: self.populate_crit_waste())
+
         from PySide6.QtWidgets import QTabWidget
         tabs = QTabWidget()
         tabs.addTab(day_tab, "Day detail")
         tabs.addTab(trend_tab, "Trend")
         tabs.addTab(act_tab, "Activity")
+        tabs.addTab(cw_tab, "Crit & waste")
 
         lay = QVBoxLayout(self)
         lay.addWidget(tabs, 1)
@@ -1650,6 +1765,7 @@ class LedgerDialog(DarkDialog):
         # appears anywhere in the ledger, not just today's. Fetch whatever's
         # missing from the cache so backfill can value all of them.
         self.frozen = main.engine.ledger.get("prices", {})
+        self.populate_crit_waste()
         if main.settings["ledger_fetch_prices"]:
             all_ores = {o for day in main.engine.ledger["days"].values()
                         for chars in day.values() for o in chars}
@@ -1882,6 +1998,29 @@ class LedgerDialog(DarkDialog):
                                 "mined.")
         elif not self.main.prices.error:
             self.status.setText("")
+
+    def populate_crit_waste(self):
+        """Per-pilot crit rate and residue for the day picked above."""
+        from PySide6.QtWidgets import QTreeWidgetItem
+        self.cw_tree.clear()
+        day = self.cw_day.currentText()
+        if not day:
+            return
+        names = sorted(self.main.engine.ledger["days"].get(day, {}))
+        if not names:
+            names = sorted(self.main.engine.chars)
+        for name in names:
+            d = self.main.crit_counter.scan_day(self.main._log_id(name), day)
+            if not d["cycles"] and not d["res_units"]:
+                continue
+            self.cw_tree.addTopLevelItem(QTreeWidgetItem([
+                self.main.disp(name),
+                f"{d['cycles']:,}",
+                f"{d['crits']:,}",
+                f"{d['rate']:.2f} %" if d["cycles"] else "\u2014",
+                f"{d['res_units']:,}",
+                f"{d['waste']:.1f} %" if d["res_units"] else "\u2014",
+            ]))
 
     def populate_activity(self):
         from PySide6.QtWidgets import QTreeWidgetItem
@@ -2406,7 +2545,7 @@ class SettingsDialog(DarkDialog):
         root.addWidget(tabs)
         root.addWidget(bb)
         root.addWidget(notice)
-        self.setMinimumWidth(520)
+        self.setMinimumWidth(550)
 
     def show_hold_sizes(self):
         dlg = OreHoldInfoDialog(self)
@@ -2500,6 +2639,23 @@ class MainWindow(QMainWindow):
             sde_paths=sde_catalog_paths(),
         )
         self.engine.drone_enabled = bool(self.settings["drone_alert_enabled"])
+        # Optional wire to a collector: settings.json gets
+        #   "forward_url": "http://<host>:6083/api/gamelog"
+        #   "forward_token": ""            (only if the collector asks for one)
+        # Absent or empty means the watcher stays entirely local, which is its
+        # default and its promise in the README.
+        self.forwarder = None
+        forward_url = str(self.settings.get("forward_url") or "").strip()
+        if forward_url:
+            from forward import Forwarder
+
+            self.forwarder = Forwarder(
+                forward_url, str(self.settings.get("forward_token") or "") or None
+            ).start()
+            self.engine.forwarder = self.forwarder
+        # Crit rate per pilot, from a second cursor over the same logs (the
+        # engine only keeps one global crit counter, all pilots mixed).
+        self.crit_counter = CritCounter(watch_dir)
         self.prices = PriceService()
         self.clients = ClientWatcher(self.settings["eve_process_names"])
         # character -> scan_ts already warned about; re-arms on re-anchor
@@ -2611,6 +2767,9 @@ class MainWindow(QMainWindow):
         self._last_alert_ts = 0.0     # rate limiter for threshold alerts
         self._combat_alerted: dict[str, float] = {}  # per-pilot combat cooldown
         self._drone_alerted: dict[str, float] = {}   # per-pilot drone cooldown
+        self._crystal_alerted: dict[str, float] = {}  # per-pilot crystal cooldown
+        # per-pilot crystals destroyed and not yet acknowledged by a click
+        self._crystal_down: dict[str, dict] = {}
         # pilots with an open problem, awaiting an all-clear:
         self._pending_resume: set[str] = set()  # idle/drone alerted; clears on mining
         self._pending_safe: set[str] = set()    # threshold/full; clears below re-arm
@@ -2821,6 +2980,20 @@ class MainWindow(QMainWindow):
     def recalculate(self):
         self.engine.recalculate()
         self.refresh()
+
+    def _log_id(self, name: str) -> str:
+        """The numeric tail of a pilot's gamelog name (_91277813.txt)."""
+        for lf in self.engine.files.values():
+            if lf.character == name:
+                return lf.path.stem.rsplit("_", 1)[-1]
+        return ""
+
+    def _crit_for(self, name: str) -> dict:
+        return self.crit_counter.scan(self._log_id(name))
+
+    def clear_crystal(self, name: str):
+        """Acknowledge a reload: the app cannot see it, the pilot can."""
+        self._crystal_down.pop(name, None)
 
     def reset_char(self, name: str):
         self.engine.reset(name)
@@ -3207,6 +3380,26 @@ class MainWindow(QMainWindow):
                     self.request_alert(
                         f"🛑 {ev.character} - {what} stopped "
                         f"(asteroid depleted)")
+            # A crystal broke: the laser is offline until you reload one and
+            # reactivate the module. 30 s per-pilot cooldown so both lasers
+            # dying together is one ping, not two.
+            if (isinstance(ev, CrystalBrokenEvent) and
+                    ev.character in self.engine.chars and
+                    now_utc - ts_to_epoch(ev.ts) < 120):
+                # Remember it on the row: the log never says when the crystal
+                # is loaded again, so the count stays up until the pilot
+                # clicks it away (both lasers dying shows as 2).
+                d = self._crystal_down.setdefault(
+                    ev.character, {"n": 0, "ts": "", "crystal": ""})
+                d["n"] += 1
+                d["ts"] = ev.ts
+                d["crystal"] = ev.crystal
+                if now_utc - self._crystal_alerted.get(ev.character, 0.0) >= 30:
+                    self._crystal_alerted[ev.character] = now_utc
+                    self.notify(
+                        f"💎 {self.disp(ev.character)} - crystal destroyed",
+                        f"{ev.module}: {ev.crystal}\n"
+                        f"Reload a crystal and reactivate the module.")
             if isinstance(ev, HoldFullEvent):
                 c = self.engine.char(ev.character)
                 if not c.notified:
@@ -3370,7 +3563,9 @@ class MainWindow(QMainWindow):
             else:
                 arm = "standby"
             row.lbl.setText(self.disp(c.name))
-            row.update_state(c.est_m3, c.capacity, c.eta_full_s(), arm)
+            row.update_state(c.est_m3, c.capacity, c.eta_full_s(), arm,
+                             self._crit_for(c.name),
+                             self._crystal_down.get(c.name))
             row.update_rock(c.target, c.rock_remaining(), c.rock_eta_s(),
                             self.disp(c.name), c.rock_status(),
                             c.mining_ore())
