@@ -177,6 +177,52 @@ CRYSTAL_BROKEN_RE = re.compile(
     r"(?P<crystal>.+?)\s+it was fitted with",
     re.IGNORECASE)
 
+
+# --- damage, both directions ------------------------------------------------
+# Real lines carry colour markup around every token, and the tail is not
+# fixed-width, so the quality is read from the END after stripping tags:
+#   <b>7</b> ... from <b>Serpentis Safeguard</b> - Hits
+#   45 to Serpentis Patroller - Hobgoblin I - Smashes
+#   1587 to Raeghoscon - asd[.D1CK](Tatara) - Caldari Navy Inferno HML - Hits
+COMBAT_QUALITIES = {"wrecks", "smashes", "penetrates", "hits", "grazes",
+                    "glances off", "glances", "scratches", "misses"}
+COMBAT_DAMAGE_RE = re.compile(
+    r"^(?P<dmg>\d[\d,\s.]*)\s+(?P<dir>from|to)\s+(?P<rest>.+)$",
+    re.IGNORECASE)
+COMBAT_MISS_RE = re.compile(r"^(?P<who>.+?)\s+misses\s+", re.IGNORECASE)
+
+
+def parse_damage_line(line: str):
+    """(dir, who, damage, weapon) for one damage line, else None.
+
+    Returned even when the line is incoming damage from an NPC: a ledger wants
+    everything the client saw, not only the hostile-player subset the alerts
+    act on.
+    """
+    plain = TAG_RE.sub("", line)
+    m = re.search(r"\(combat\)\s*(?P<body>.+)$", plain)
+    if not m:
+        return None
+    body = m.group("body").strip()
+    miss = COMBAT_MISS_RE.match(body)
+    if miss:
+        return ("in", miss.group("who").strip(), 0, "")
+    d = COMBAT_DAMAGE_RE.match(body)
+    if not d:
+        return None                        # EWAR, notifications: not damage
+    amount = re.sub(r"[^\d]", "", d.group("dmg"))
+    if not amount:
+        return None
+    rest = d.group("rest").strip().rstrip("-").strip()
+    parts = [x.strip() for x in rest.split(" - ")]
+    if parts and parts[-1].lower() in COMBAT_QUALITIES:
+        parts.pop()
+    weapon = parts.pop() if len(parts) > 1 else ""
+    who = " - ".join(parts) if parts else rest
+    return ("out" if d.group("dir").lower() == "to" else "in",
+            who.strip(), int(amount), weapon.strip())
+
+
 # --- combat (being attacked) ---
 # Incoming damage after tag-strip: "287 from Attacker - Smashes"
 COMBAT_DMG_RE = re.compile(
@@ -700,8 +746,14 @@ class Engine:
         # activity: day -> char -> state -> seconds spent in that state
         #         (mining / idle / full / offline). Forward-accumulated from
         #         live ticks by the GUI; not derived from logs on replay.
+        # combat:  day -> char -> {"out": {module: {n, dmg, best}},
+        #                          "in":  {source: {n, dmg, best}}}
+        # combat_reads: file -> high-water line, the same replay-safe position
+        #          the mining ledger keeps in "reads" (separate because a
+        #          combat line must not advance the mining cursor).
         self.ledger = {"marks": {}, "mark_counts": {}, "reads": {},
-                       "days": {}, "prices": {}, "activity": {}}
+                       "days": {}, "prices": {}, "activity": {},
+                       "combat": {}, "combat_reads": {}}
         # per-run, per-character (ts, ticks seen in that second) - see
         # _tick_ordinal
         self._seen_at: dict[str, tuple[str, int]] = {}
@@ -800,7 +852,9 @@ class Engine:
                                "reads": dict(data.get("reads", {})),
                                "days": data["days"],
                                "prices": dict(data.get("prices", {})),
-                               "activity": dict(data.get("activity", {}))}
+                               "activity": dict(data.get("activity", {})),
+                               "combat": dict(data.get("combat", {})),
+                               "combat_reads": dict(data.get("combat_reads", {}))}
         except Exception as e:
             log.warning("ledger load failed: %s", e)
         self._prune_reads()
@@ -854,11 +908,45 @@ class Engine:
             self.ledger["prices"].pop(old, None)
         for old in [d for d in activity if d not in keep]:
             activity.pop(old, None)
+        combat = self.ledger.setdefault("combat", {})
+        for old in [d for d in combat if d not in keep]:
+            combat.pop(old, None)
         try:
             self.ledger_path.write_text(
                 json.dumps(self.ledger, indent=1), encoding="utf-8")
         except OSError as e:
             log.warning("ledger save failed: %s", e)
+
+
+    def _ledger_combat(self, character: str, line: str, fname: str,
+                       line_no: int) -> None:
+        """Accrue one damage line into the daily combat ledger, once ever.
+
+        Same contract as _ledger_add: the position (file, line) is the
+        identity, because a timestamp is second-resolution and a volley
+        reports many lines inside one second. Positions are kept separate
+        from the mining cursor so neither ledger can skip the other's lines.
+        """
+        parsed = parse_damage_line(line)
+        if parsed is None:
+            return
+        direction, who, damage, weapon = parsed
+        pos = self.ledger["combat_reads"].get(fname)
+        if pos is not None and line_no < int(pos):
+            return
+        ts = LINE_RE.match(line)
+        day = "unknown"
+        if ts:
+            day = ts.group("ts").replace(".", "-")[:10]
+        per_day = self.ledger["combat"].setdefault(day, {})
+        per_char = per_day.setdefault(character, {"out": {}, "in": {}})
+        side = per_char.setdefault(direction, {})
+        key = weapon or who or "unattributed"
+        slot = side.setdefault(key, {"n": 0, "dmg": 0, "best": 0})
+        slot["n"] += 1
+        slot["dmg"] += damage
+        slot["best"] = max(slot["best"], damage)
+        self.ledger["combat_reads"][fname] = line_no + 1
 
     def _ledger_add(self, ev: MiningEvent, fname: str, line_no: int) -> bool:
         """Accrue one tick into the daily ledger, exactly once ever.
@@ -1144,6 +1232,10 @@ class Engine:
             name = lf.character or lf.path.stem
             for i, ln in enumerate(lines):
                 line_no = lf.first_line_no + i
+                # Damage is ledger material whether or not alerts are on, and
+                # whether or not the line produced an event.
+                if "(combat)" in ln:
+                    self._ledger_combat(name, ln, fname, line_no)
                 ev = self._parse_line(name, ln)
                 if ev is None:
                     # Damage lines are data, not alerts: they must travel even

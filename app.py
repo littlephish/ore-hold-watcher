@@ -1747,12 +1747,41 @@ class LedgerDialog(DarkDialog):
         self.cw_day.currentTextChanged.connect(
             lambda *_: self.populate_crit_waste())
 
+
+        # Combat tab: damage dealt and taken, per day, per module. The same
+        # shape as the ore tab above, because it answers the same question --
+        # how much did my gear produce today -- for a different kind of work.
+        cb_tab = QWidget()
+        cblay = QVBoxLayout(cb_tab)
+        cbrow = QHBoxLayout()
+        cbrow.addWidget(QLabel("Day (EVE/UTC):"))
+        self.cb_day = QComboBox()
+        for d in sorted(main.engine.ledger.get("combat", {}), reverse=True):
+            self.cb_day.addItem(d)
+        cbrow.addWidget(self.cb_day, 1)
+        cblay.addLayout(cbrow)
+        self.cb_tree = QTreeWidget()
+        self.cb_tree.setColumnCount(5)
+        self.cb_tree.setHeaderLabels(["Pilot / Module", "Shots", "Damage",
+                                      "Average", "Best"])
+        self.cb_tree.setRootIsDecorated(True)
+        cblay.addWidget(self.cb_tree, 1)
+        cb_note = QLabel(
+            "Counted from every (combat) line the client writes: a shot that "
+            "missed is a shot that was fired. 'In' is what hit you, keyed by "
+            "the attacker or the module that caused it.")
+        cb_note.setWordWrap(True)
+        cb_note.setStyleSheet("color: #949ba4;")
+        cblay.addWidget(cb_note)
+        self.cb_day.currentTextChanged.connect(lambda *_: self.populate_combat())
+
         from PySide6.QtWidgets import QTabWidget
         tabs = QTabWidget()
         tabs.addTab(day_tab, "Day detail")
         tabs.addTab(trend_tab, "Trend")
         tabs.addTab(act_tab, "Activity")
         tabs.addTab(cw_tab, "Crit & waste")
+        tabs.addTab(cb_tab, "Combat")
 
         lay = QVBoxLayout(self)
         lay.addWidget(tabs, 1)
@@ -2025,6 +2054,39 @@ class LedgerDialog(DarkDialog):
                 f"{d['res_units']:,}",
                 f"{d['waste']:.1f} %" if d["res_units"] else "\u2014",
             ]))
+
+
+    def populate_combat(self):
+        from PySide6.QtWidgets import QTreeWidgetItem
+        self.cb_tree.clear()
+        day = self.cb_day.currentText()
+        data = self.main.engine.ledger.get("combat", {}).get(day, {})
+        for char in sorted(data, key=lambda c: c.lower()):
+            sides = data[char]
+            dealt = sum(s["dmg"] for s in (sides.get("out") or {}).values())
+            taken = sum(s["dmg"] for s in (sides.get("in") or {}).values())
+            head = QTreeWidgetItem(
+                [self.main.disp(char), "", f"{dealt:,} dealt / {taken:,} taken",
+                 "", ""])
+            head.setFont(0, bold_font(head.font(0)))
+            self.cb_tree.addTopLevelItem(head)
+            for side, label in (("out", "Dealt"), ("in", "Taken")):
+                items = sorted((sides.get(side) or {}).items(),
+                               key=lambda kv: -kv[1]["dmg"])
+                if not items:
+                    continue
+                group = QTreeWidgetItem(
+                    [label, str(sum(s["n"] for _, s in items)),
+                     f"{sum(s['dmg'] for _, s in items):,}", "", ""])
+                head.addChild(group)
+                for name, slot in items:
+                    n = max(slot["n"], 1)
+                    group.addChild(QTreeWidgetItem(
+                        [name, str(slot["n"]), f"{slot['dmg']:,}",
+                         f"{slot['dmg'] // n:,}", f"{slot['best']:,}"]))
+            head.setExpanded(True)
+        for col in range(5):
+            self.cb_tree.resizeColumnToContents(col)
 
     def populate_activity(self):
         from PySide6.QtWidgets import QTreeWidgetItem
