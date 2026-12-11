@@ -1284,8 +1284,18 @@ class CharRow(QWidget):
         # button whenever the row was rebuilt (every few minutes, and once at
         # startup), which silently zeroed the pilot's gauge. A press comes from
         # the finger; a click can come from a rebuild.
-        self.btn_reset.pressed.connect(
+        # Long press, not a click. Qt replayed a press on this button every
+        # time the row was rebuilt -- about ten seconds after startup, then
+        # every few minutes -- and each replay zeroed the pilot's gauge. A
+        # synthetic press lasts microseconds; a finger lasts. Eight hundred
+        # milliseconds is the difference between the two.
+        self._reset_timer = QTimer(self)
+        self._reset_timer.setSingleShot(True)
+        self._reset_timer.setInterval(800)
+        self._reset_timer.timeout.connect(
             lambda: self.main.reset_char(self.name))
+        self.btn_reset.pressed.connect(self._reset_timer.start)
+        self.btn_reset.released.connect(self._reset_timer.stop)
 
         top = QHBoxLayout()
         top.setContentsMargins(0, 0, 0, 0)

@@ -900,7 +900,13 @@ class Engine:
         data = {"characters": chars}
         try:
             self.state_path.parent.mkdir(parents=True, exist_ok=True)
-            self.state_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+            # Write-then-rename: a kill during the write left a zero-byte file,
+            # and the next start then had no anchors at all -- which is how a
+            # display ends up showing 0 % on a hold that was full. Rename is
+            # atomic, so the old file stays valid until the new one is complete.
+            tmp = self.state_path.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+            os.replace(tmp, self.state_path)
         except OSError:
             pass
 
