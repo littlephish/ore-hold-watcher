@@ -1291,21 +1291,14 @@ class CharRow(QWidget):
         # every few minutes -- and each replay zeroed the pilot's gauge. A
         # synthetic press lasts microseconds; a finger lasts. Eight hundred
         # milliseconds is the difference between the two.
-        self._reset_timer = QTimer(self)
-        self._reset_timer.setSingleShot(True)
-        self._reset_timer.setInterval(500)
-        self._reset_timer.timeout.connect(
-            lambda: self.main.reset_char(self.name))
-        # INFO logs on press/release: an invisible button can only be
-        # debugged by making its input chain visible. On macOS the whole
-        # pipeline tested fine offscreen; if a real finger still produces
-        # no logs, the click is landing on a different window/widget.
-        self.btn_reset.pressed.connect(
-            lambda: (log.info("reset btn PRESSED (%s)", self.name),
-                     self._reset_timer.start()))
-        self.btn_reset.released.connect(
-            lambda: (log.info("reset btn RELEASED (%s)", self.name),
-                     self._reset_timer.stop()))
+        # A REAL click between ghost clicks. Qt replays a synthetic press on
+        # every row rebuild (see the history above) -- but a synthetic press
+        # lasts microseconds while a human click is 80-200 ms. Measuring the
+        # press->release duration keeps the guard and drops the gesture tax:
+        # a normal click resets, a ghost does not.
+        self._pressed_at = 0.0
+        self.btn_reset.pressed.connect(self._reset_press)
+        self.btn_reset.released.connect(self._reset_release)
 
         top = QHBoxLayout()
         top.setContentsMargins(0, 0, 0, 0)
@@ -1330,6 +1323,7 @@ class CharRow(QWidget):
         bar_row.addWidget(self.bar, 1)
         bar_row.addWidget(self.btn_reset, 0)
         lay.addLayout(bar_row)
+
         # Rock countdown: the row's answer to the tray gauge's inner ring.
         # Same blue, same anchor as the fill bar above it, opposite direction -
         # it starts full when the scan lands and drains back to the left edge.
@@ -1359,6 +1353,18 @@ class CharRow(QWidget):
         self.combat.setWordWrap(True)
         self.combat.setVisible(False)
         lay.addWidget(self.combat)
+
+    def _reset_press(self):
+        self._pressed_at = time.time()
+
+    def _reset_release(self):
+        held = time.time() - self._pressed_at if self._pressed_at else 0.0
+        self._pressed_at = 0.0
+        if held < 0.05:
+            # ghost press from a row rebuild, not a finger
+            return
+        self.main.reset_char(self.name)
+
 
     def update_combat(self, dps_fn, top_fn, under_fire_fn):
         """Read the engine's combat ring and show it -- or hide the line.
