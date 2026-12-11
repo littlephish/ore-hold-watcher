@@ -864,6 +864,16 @@ class Engine:
             data = json.loads(self.state_path.read_text(encoding="utf-8"))
         except Exception:
             return
+        # Older state files may carry the hauler's pseudo-row as a real
+        # character (a name-mismatch once leaked it into engine.chars, where
+        # it accrued activity time and was published as a pilot page). The
+        # pseudo-row is display-only: anything starting with the sink glyph
+        # is dropped on load, and must never be re-saved.
+        sink_names = [n for n in list(data.get("characters", {}))
+                      if n.startswith("\u275a")]
+        for n in sink_names:
+            log.warning("load_state: dropping pseudo-pilot sink character %s", n)
+            data["characters"].pop(n, None)
         for name, d in data.get("characters", {}).items():
             anchor_m3 = float(d.get("anchor_m3", 0.0))
             self.chars[name] = CharacterState(

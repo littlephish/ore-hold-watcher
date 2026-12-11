@@ -3329,10 +3329,13 @@ class MainWindow(QMainWindow):
         self.refresh()
 
     def reset_char(self, name: str):
-        if name == ORCA_SINK_NAME:
+        if name in (ORCA_SINK_NAME, sink_label(self.settings)):
             # The hauler row's reset means something different: the hauler
             # itself unloaded, so its accumulated counter zeroes -- and it
-            # must NOT be re-routed into itself (a loop, and wrong).
+            # must NOT be re-routed into itself (a loop, and wrong). Both
+            # name forms are checked because CharRow's menu passes whatever
+            # string it was built with -- a mismatch once leaked the sink
+            # into engine.chars as a live character.
             self.sink_unloaded()
             return
         warmup = getattr(self, "_started_at", None)
