@@ -1293,11 +1293,19 @@ class CharRow(QWidget):
         # milliseconds is the difference between the two.
         self._reset_timer = QTimer(self)
         self._reset_timer.setSingleShot(True)
-        self._reset_timer.setInterval(800)
+        self._reset_timer.setInterval(500)
         self._reset_timer.timeout.connect(
             lambda: self.main.reset_char(self.name))
-        self.btn_reset.pressed.connect(self._reset_timer.start)
-        self.btn_reset.released.connect(self._reset_timer.stop)
+        # INFO logs on press/release: an invisible button can only be
+        # debugged by making its input chain visible. On macOS the whole
+        # pipeline tested fine offscreen; if a real finger still produces
+        # no logs, the click is landing on a different window/widget.
+        self.btn_reset.pressed.connect(
+            lambda: (log.info("reset btn PRESSED (%s)", self.name),
+                     self._reset_timer.start()))
+        self.btn_reset.released.connect(
+            lambda: (log.info("reset btn RELEASED (%s)", self.name),
+                     self._reset_timer.stop()))
 
         top = QHBoxLayout()
         top.setContentsMargins(0, 0, 0, 0)
