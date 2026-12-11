@@ -35,7 +35,7 @@ log = logging.getLogger("orewatcher.app")
 from PySide6.QtCore import Qt, QTimer, QSize, QRect
 from PySide6.QtGui import (QAction, QBrush, QColor, QIcon, QPainter, QPen,
                            QPixmap, QFont)
-from PySide6.QtWidgets import (QApplication, QComboBox, QDialog,
+from PySide6.QtWidgets import (QApplication, QComboBox, QDialog, QFrame,
                                QDialogButtonBox, QDoubleSpinBox, QFileDialog,
                                QFormLayout, QHBoxLayout, QInputDialog, QLabel,
                                QLineEdit, QMainWindow, QMenu, QMessageBox,
@@ -55,6 +55,18 @@ APP_NAME = "Ore Hold Watcher"
 # The hauler pseudo-row: not a gamelog character, the residual of the fleet's
 # miner resets. Name is display-only and never collides with a real pilot.
 ORCA_SINK_NAME = "❚ Orca ore hold (transfers)"
+ORCA_SINK_M3 = 187500.0   # Orca ore hold at Industrial Command Ships V
+
+
+def sink_label(settings) -> str:
+    """The sink row's name, told by who flies the hauler.
+
+    "hauler's Orca (transfers)" beats "Orca" because the fleet knows the
+    pilot. Falls back to the generic name when unset.
+    """
+    pilot = str(settings.data.get("sink_pilot") or "").strip()
+    return (f"❚ {pilot}'s Orca (transfers)" if pilot
+            else ORCA_SINK_NAME)
 ORCA_SINK_M3 = 187500.0   # Orca ore hold at Industrial Command Ships V
 ORG_DIR = "OreHoldWatcher"
 # Stable Windows identity for the taskbar button and toast notifications, so
@@ -233,6 +245,12 @@ def detect_log_dir() -> Path:
 DEFAULT_SETTINGS = {
     "log_dir": "",   # "" = auto-detect the active user's Documents/EVE/logs/Gamelogs
     "debug_verbose": False,
+    # The hauler pilot: the character whose ore hold RECEIVES the fleet's
+    # transfers (in this fleet hauler flies the Orca). Resetting this
+    # pilot's hold does NOT feed the sink -- it IS the sink. Empty = the
+    # sink feature is off (every reset is treated as a real unload).
+    "sink_pilot": "hauler",
+    "sink_capacity_m3": 187500.0,   # Orca ore hold, ICS V
     "threshold_pct": 90.0,
     "rearm_margin_pct": 5.0,
     "default_capacity": 180000.0,
@@ -1262,7 +1280,11 @@ class CharRow(QWidget):
             "QPushButton { border: none; padding: 0; color: #949ba4; "
             "font-size: 13px; background: transparent; } "
             "QPushButton:hover { color: #ffffff; }")
-        self.btn_reset.clicked.connect(
+        # `pressed`, not `clicked`: Qt delivered a synthetic click on this
+        # button whenever the row was rebuilt (every few minutes, and once at
+        # startup), which silently zeroed the pilot's gauge. A press comes from
+        # the finger; a click can come from a rebuild.
+        self.btn_reset.pressed.connect(
             lambda: self.main.reset_char(self.name))
 
         top = QHBoxLayout()
@@ -2930,7 +2952,7 @@ class MainWindow(QMainWindow):
         sink.setObjectName("row")
         slay = QVBoxLayout(sink)
         slay.setContentsMargins(0, 0, 0, 0)
-        self.sink_row = CharRow(self, ORCA_SINK_NAME)
+        self.sink_row = CharRow(self, sink_label(self.settings))
         self.sink_row.dot.setVisible(False)   # no client behind this row
         # the reset button here means "the hauler unloaded", not "reset me"
         self.sink_row.btn_reset.setToolTip(
@@ -3246,10 +3268,13 @@ class MainWindow(QMainWindow):
             log.warning("reset for %s ignored: startup grace window", name)
             return
         emptied = self.engine.reset(name)
-        if emptied > 0:
+        if emptied > 0 and name != str(self.settings.data.get("sink_pilot") or ""):
             # A miner hold reset is a transfer to the hauler in this fleet,
             # not a station unload: the volume does not vanish, it moves to
-            # the Orca's ore hold, which cannot see it happen in its own log.
+            # the hauler's ore hold, which cannot see it happen in its own
+            # log. The hauler's OWN reset is different: that hold already
+            # IS the sink, so emptying it is the unload itself. (Set
+            # "sink_pilot": "" in settings.json if no one flies one.)
             self.engine.transfer_sink_m3 += emptied
             self.engine.transfer_sink_events += 1
         self.refresh()
@@ -3313,13 +3338,13 @@ class MainWindow(QMainWindow):
         # its residual total outranks every miner, the aggregate gauge shows
         # the sink, because that is the hold that will stop the fleet first.
         if best is None or sink_pct > best[1].pct:
-            best = (ORCA_SINK_NAME,
+            best = (sink_name,
                     type("S", (), {"pct": sink_pct})())
             values = {
                 "pct": f"{sink_pct:.0f}",
                 "m3": f"{self.engine.transfer_sink_m3:.0f}",
                 "cap": f"{sink_cap:.0f}",
-                "pilot": ORCA_SINK_NAME[:40],
+                "pilot": sink_name[:40],
                 "eta": "",
             }
         else:
@@ -3347,7 +3372,8 @@ class MainWindow(QMainWindow):
         sink_pct = (self.engine.transfer_sink_m3 /
                     float(self.settings.data.get("sink_capacity_m3")
                           or ORCA_SINK_M3) * 100.0)
-        per[ORCA_SINK_NAME] = {
+        sink_name = sink_label(self.settings)
+        per[sink_name] = {
             "pct": f"{sink_pct:.0f}",
             "m3": f"{self.engine.transfer_sink_m3:.0f}",
             "cap": (f"{float(self.settings.data.get('sink_capacity_m3') or ORCA_SINK_M3):.0f}"),
@@ -3382,9 +3408,11 @@ class MainWindow(QMainWindow):
             emptied = self.engine.reset(target)
         else:
             return
-        if emptied and emptied > 0:
+        if (emptied and emptied > 0 and
+                target != str(self.settings.data.get("sink_pilot") or "")):
             # Same fleet rule as the desktop button: an emptied miner hold
             # went somewhere, and in this fleet "somewhere" is the hauler.
+            # The hauler's own reset is the unload, not a transfer in.
             self.engine.transfer_sink_m3 += emptied
             self.engine.transfer_sink_events += 1
         log.info("mqtt: hold reset for %s", target or "?")
@@ -3985,7 +4013,7 @@ class MainWindow(QMainWindow):
         sub = (f"{self.engine.transfer_sink_events} transfer"
                f"{'s' if self.engine.transfer_sink_events != 1 else ''}"
                f" since last unload")
-        self.sink_row.lbl.setText(f"{ORCA_SINK_NAME} \u00b7 {sub}")
+        self.sink_row.lbl.setText(f"{sink_label(self.settings)} · {sub}")
         self.sink_frame.setVisible(m3 > 0 or pct > 0)
 
     def _update_combat_strip(self):

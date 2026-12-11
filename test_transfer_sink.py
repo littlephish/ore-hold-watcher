@@ -110,12 +110,31 @@ def test_miner_hold_survives_restart():
     print("ok   miner hold anchor survives restart")
 
 
+def test_sink_pilot_reset_is_not_a_transfer():
+    """The hauler's own reset IS the unload; routing it into itself would
+    double-count its own hold as both source and destination."""
+    tmp = Path(tempfile.mkdtemp())
+    eng = _engine(tmp)
+    eng.char("hauler").est_m3 = 100000.0      # the hauler itself
+    eng.char("miner1").est_m3 = 40000.0
+    SINK_PILOT = "hauler"
+    for name in ("hauler", "miner1"):
+        m3 = eng.reset(name)
+        if m3 and name != SINK_PILOT:
+            eng.transfer_sink_m3 += m3
+            eng.transfer_sink_events += 1
+    assert eng.transfer_sink_m3 == 40000.0, eng.transfer_sink_m3
+    assert eng.transfer_sink_events == 1
+    print("ok   hauler's own reset does not feed the sink")
+
+
 def main():
     test_reset_returns_emptied_volume()
     test_reset_all_returns_sum()
     test_sink_accumulates_and_unloads()
     test_sink_is_not_persisted()
     test_miner_hold_survives_restart()
+    test_sink_pilot_reset_is_not_a_transfer()
     print("ALL TESTS PASSED")
 
 
