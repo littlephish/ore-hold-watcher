@@ -1728,9 +1728,10 @@ class LedgerDialog(DarkDialog):
         self.day_combo.currentTextChanged.connect(lambda *_: self.populate())
 
         self.tree = QTreeWidget()
-        self.tree.setColumnCount(4)
+        self.tree.setColumnCount(6)
         self.tree.setHeaderLabels(["Character / Ore", "Units", "m³",
-                                   "ISK (compressed, Jita buy)"])
+                                   "ISK (compressed, Jita buy)",
+                                   "m³+u/h while mining", "ISK/h while mining"])
         self.tree.setRootIsDecorated(True)
 
         self.status = QLabel("")
@@ -1796,7 +1797,8 @@ class LedgerDialog(DarkDialog):
         self.act_tree = QTreeWidget()
         self.act_tree.setColumnCount(6)
         self.act_tree.setHeaderLabels(
-            ["Character"] + [lbl for _, lbl, _ in ACTIVITY_STATES] + ["Total"])
+            ["Character"] + [lbl for _, lbl, _ in ACTIVITY_STATES]
+            + ["Total", "Rate while mining", "Mined (day)"])
         self.act_tree.setRootIsDecorated(False)
         aclay.addWidget(self.act_tree, 1)
 
@@ -2087,8 +2089,28 @@ class LedgerDialog(DarkDialog):
         def fmt_isk(v):
             return f"{v:,.0f}" if v is not None else "-"
 
+        # Mined-hours for the day: the activity ledger's "mining" bucket is
+        # wall-clock spent in the mining state, which is exactly the
+        # denominator a rate over this day's totals needs. A pilot with no
+        # activity entry gets no rate rather than a divide-by-guess.
+        act_day = self.main.engine.ledger.get("activity", {}).get(day, {})
+
+        def mined_hours(char):
+            return float(act_day.get(char, {}).get("mining", 0.0)) / 3600.0
+
+        def rate_cell(units, m3, hours):
+            if hours <= 0:
+                return "-"
+            return f"{(m3 / hours):,.0f} m³/h · {(units / hours):,.0f} u/h"
+
+        def isk_rate(isk_v, hours):
+            if hours <= 0 or isk_v is None:
+                return "-"
+            return f"{isk_v / hours:,.0f}"
+
         g_units = g_m3 = 0
         g_isk, g_isk_partial = 0.0, False
+        g_seconds = 0.0
         for char in sorted(data, key=lambda c: c.lower()):
             ores_d = data[char]
             c_units = sum(ores_d.values())
@@ -2097,34 +2119,41 @@ class LedgerDialog(DarkDialog):
             vals = [isk(o, q) for o, q in ores_d.items()]
             c_isk = sum(v for v in vals if v is not None)
             partial = any(v is None for v in vals)
+            hours = mined_hours(char)
+            g_seconds += hours * 3600.0
+            c_isk_show = (c_isk if not partial or c_isk else None)
             parent = QTreeWidgetItem(
                 [self.main.disp(char), f"{c_units:,}", f"{c_m3:,.0f}",
-                 fmt_isk(c_isk if not partial or c_isk else None)
-                 + (" (partial)" if partial and c_isk else "")])
+                 fmt_isk(c_isk_show) + (" (partial)" if partial and c_isk else ""),
+                 rate_cell(c_units, c_m3, hours),
+                 isk_rate(c_isk_show, hours)])
             f = bold_font(parent.font(0))
-            for col in range(4):
+            for col in range(6):
                 parent.setFont(col, f)
             for ore in sorted(ores_d):
                 q = ores_d[ore]
                 m3 = (table.unit_volume(ore) or 0) * q
                 parent.addChild(QTreeWidgetItem(
                     ["    " + ore, f"{q:,}", f"{m3:,.0f}",
-                     fmt_isk(isk(ore, q))]))
+                     fmt_isk(isk(ore, q)), "-", "-"]))
             self.tree.addTopLevelItem(parent)
             parent.setExpanded(True)
             g_units += c_units
             g_m3 += c_m3
             g_isk += c_isk
             g_isk_partial = g_isk_partial or partial
+        g_hours = g_seconds / 3600.0
         total = QTreeWidgetItem(
             ["TOTAL", f"{g_units:,}", f"{g_m3:,.0f}",
              (f"{g_isk:,.0f}" + (" (partial)" if g_isk_partial else ""))
+             if g_isk else "-",
+             rate_cell(g_units, g_m3, g_hours), isk_rate(g_isk, g_hours)
              if g_isk else "-"])
         f = bold_font(total.font(0))
-        for col in range(4):
+        for col in range(6):
             total.setFont(col, f)
         self.tree.addTopLevelItem(total)
-        for col in range(4):
+        for col in range(6):
             self.tree.resizeColumnToContents(col)
         if not data:
             self.status.setText("No mining recorded for this day yet."
@@ -2200,6 +2229,12 @@ class LedgerDialog(DarkDialog):
         data = self.main.engine.ledger.get("activity", {}).get(day, {})
         keys = [k for k, _, _ in ACTIVITY_STATES]
         totals = {k: 0.0 for k in keys}
+        # Rate while mining: m³/h at which each pilot actually mined today.
+        # Numerator = the day's mined m³ from the ore ledger; denominator =
+        # this activity row's own mining bucket. No mining time -> no rate
+        # rather than a divide-by-guess.
+        table = self.main.engine.table
+        day_ores = self.main.engine.ledger["days"].get(day, {})
         for char in sorted(data, key=lambda c: c.lower()):
             st = data[char]
             row_total = 0.0
@@ -2210,18 +2245,28 @@ class LedgerDialog(DarkDialog):
                 totals[k] += v
                 cells.append(fmt_dur(v) if v else "-")
             cells.append(fmt_dur(row_total))
+            hours = float(st.get("mining", 0.0)) / 3600.0
+            ores_d = day_ores.get(char, {})
+            m3 = sum((table.unit_volume(o) or 0) * q for o, q in ores_d.items())
+            cells.append(f"{(m3 / hours):,.0f} m³/h" if hours > 0 else "-")
+            cells.append(f"{m3:,.0f} m³" if m3 else "-")
             item = QTreeWidgetItem(cells)
             item.setFont(0, bold_font(item.font(0)))
             self.act_tree.addTopLevelItem(item)
         grand = sum(totals.values())
+        hours_g = sum(float(data.get(c, {}).get("mining", 0.0)) for c in data) / 3600.0
+        m3_g = sum((table.unit_volume(o) or 0) * q
+                   for ores_d in day_ores.values() for o, q in ores_d.items())
         tot = QTreeWidgetItem(
             ["TOTAL"] + [fmt_dur(totals[k]) if totals[k] else "-" for k in keys]
-            + [fmt_dur(grand) if grand else "-"])
+            + [fmt_dur(grand) if grand else "-",
+               f"{(m3_g / hours_g):,.0f} m³/h" if hours_g > 0 else "-",
+               f"{m3_g:,.0f} m³" if m3_g else "-"])
         f = bold_font(tot.font(0))
-        for col in range(6):
+        for col in range(8):
             tot.setFont(col, f)
         self.act_tree.addTopLevelItem(tot)
-        for col in range(6):
+        for col in range(8):
             self.act_tree.resizeColumnToContents(col)
 
     def update_activity_chart(self):
