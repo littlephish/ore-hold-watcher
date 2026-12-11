@@ -2923,6 +2923,7 @@ class MainWindow(QMainWindow):
             sde_paths=sde_catalog_paths(),
         )
         self.engine.drone_enabled = bool(self.settings["drone_alert_enabled"])
+        self.engine.sink_pilot = str(self.settings.data.get("sink_pilot") or "")
         # Optional wire to a collector: settings.json gets
         #   "forward_url": "http://<host>:6083/api/gamelog"
         #   "forward_token": ""            (only if the collector asks for one)
@@ -3653,6 +3654,8 @@ class MainWindow(QMainWindow):
                 self.settings["compressed_leaves_hold"])
             self.engine.combat_enabled = bool(
                 self.settings["combat_alert_enabled"])
+            self.engine.sink_pilot = str(
+                self.settings.data.get("sink_pilot") or "")
             self.engine.drone_enabled = bool(
                 self.settings["drone_alert_enabled"])
             self.engine.ledger_enabled = bool(

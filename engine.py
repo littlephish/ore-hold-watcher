@@ -300,6 +300,11 @@ class CompressionEvent:
     ore: str          # raw ore name
     delta_m3: float   # negative: how much the hold shrank
     ts: str
+    # True when the pilot compresses INTO his own ore hold (the hauler): the
+    # compressed stack stays in the hold as cargo, so the hold keeps the
+    # compressed volume instead of emptying. Set by the parser from
+    # Engine.sink_pilot (app.py's settings "sink_pilot").
+    keeps_compressed_in_hold: bool = False
 
 
 @dataclass
@@ -786,6 +791,10 @@ class Engine:
         # when False, (combat) lines are skipped at the parser level -
         # no combat scanning happens at all
         self.combat_enabled = combat_enabled
+        # The hauler pilot (flies the Orca): compresses INTO his own ore
+        # hold, so his compression keeps the compressed stack as cargo.
+        # app.py sets this from settings "sink_pilot".
+        self.sink_pilot: str = ""
         # Fleet ore sink: a hold reset on a miner usually means "the pilot
         # emptied the hold into the hauler" (an Orca, in this fleet). The
         # gamelog has NO line for a player-to-player transfer (checked: only
@@ -1390,8 +1399,10 @@ class Engine:
                     dirty = True
                 elif isinstance(ev, CompressionEvent):
                     self.stats["compress_events"] += 1
-                    log.info("compress: %s %d %s -> delta %.1f m3",
-                             ev.character, ev.qty, ev.ore, ev.delta_m3)
+                    log.info("compress: %s %d %s -> delta %.1f m3%s",
+                             ev.character, ev.qty, ev.ore, ev.delta_m3,
+                             " (compressed stays in hold)" if
+                             ev.keeps_compressed_in_hold else "")
                     c = self.char(ev.character)
                     c.est_m3 = max(0.0, c.est_m3 + ev.delta_m3)
                     if c.est_m3 < c.capacity:
@@ -1496,6 +1507,17 @@ class Engine:
             raw_vol = self.table.unit_volume(ore)
             if qty <= 0 or raw_vol is None:
                 return None
+            hauler = (character == self.sink_pilot)
+            if hauler:
+                # The hauler compresses in place: hold shrinks by the raw
+                # stack and refills with the compressed stack, which stays.
+                comp_vol = self.table.unit_volume("Compressed " + ore)
+                if comp_vol is None:
+                    comp_vol = raw_vol / 100.0
+                delta = qty * (comp_vol - raw_vol)
+                return CompressionEvent(character=character, qty=qty, ore=ore,
+                                        delta_m3=delta, ts=m.group("ts"),
+                                        keeps_compressed_in_hold=True)
             if self.compressed_leaves_hold:
                 delta = -qty * raw_vol
             else:
