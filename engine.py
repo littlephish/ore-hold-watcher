@@ -124,6 +124,7 @@ def ts_to_epoch(ts: str) -> float:
 
 
 RATE_WINDOW_S = 600   # mining rate = volume over the last 10 minutes
+COMBAT_WINDOW_S = 60  # combat ring: dps gauges over the last minute
 RATE_IDLE_S = 300     # no cycle for 5 min -> treat as not mining (no ETA)
 
 # Ticks arrive in BURSTS, not one at a time: several lasers on one ship land
@@ -505,6 +506,11 @@ class CharacterState:
     # freshly pasted scan have an ETA immediately instead of measuring from
     # scratch. Not persisted; the startup replay refills it.
     ore_ticks: deque = field(default_factory=deque)
+    # Combat ring, the mining ledger's twin: (epoch, dir, amount, attacker)
+    # for every damage line the client wrote, in and out. Not persisted for
+    # the same reason rate/ore_ticks are not -- the replay refills it, and a
+    # persisted total would double on every restart (the anchor rule again).
+    combat_events: deque = field(default_factory=deque)
 
     def note_tick(self, epoch: float, ore: str, units: int):
         """Record one mining/residue tick for the rolling rate window."""
@@ -514,6 +520,54 @@ class CharacterState:
         while (self.ore_ticks and
                epoch - self.ore_ticks[0][0] > RATE_WINDOW_S):
             self.ore_ticks.popleft()
+
+    def note_damage(self, epoch: float, direction: str, amount: int,
+                    who: str):
+        """One damage line for the combat ring. Same rolling-window shape as
+        note_tick: the replay refills it, so nothing here is persisted."""
+        if not epoch:
+            return
+        if time.time() - epoch > COMBAT_WINDOW_S:
+            return                # old replay; the gauge would read "under fire"
+        self.combat_events.append((epoch, direction, int(amount), who))
+        # Evict on WALL CLOCK, not on the inserted event's own timestamp:
+        # a replay pushes old lines after new ones, so popping from the head
+        # against an old epoch would drop everything -- including events
+        # that are current.
+        now = time.time()
+        while (self.combat_events and
+               now - self.combat_events[0][0] > COMBAT_WINDOW_S):
+            self.combat_events.popleft()
+
+    def combat_dps(self, direction: str, seconds: float) -> float:
+        """Damage per second over the trailing `seconds`, one direction."""
+        now = time.time()
+        total = 0
+        for ep, d, amt, _who in self.combat_events:
+            if d != direction:
+                continue
+            if now - ep <= seconds:
+                total += amt
+        return total / seconds
+
+    def combat_top(self, direction: str, seconds: float) -> tuple[str, int]:
+        """(who, total damage) over the trailing window, or ("", 0)."""
+        now = time.time()
+        acc: dict[str, int] = {}
+        for ep, d, amt, who in self.combat_events:
+            if d != direction or now - ep > seconds:
+                continue
+            acc[who] = acc.get(who, 0) + amt
+        if not acc:
+            return "", 0
+        top = max(acc.items(), key=lambda kv: kv[1])
+        return top
+
+    def combat_under_fire(self, seconds: float = 30.0) -> bool:
+        """True while damage is still arriving (or just stopped)."""
+        if not self.combat_events:
+            return False
+        return time.time() - self.combat_events[-1][0] <= seconds
 
     def ore_tick_times(self, ore: str) -> list[tuple[float, int]]:
         """[(epoch, units)] for one ore, oldest first."""
@@ -1240,9 +1294,12 @@ class Engine:
             for i, ln in enumerate(lines):
                 line_no = lf.first_line_no + i
                 # Damage is ledger material whether or not alerts are on, and
-                # whether or not the line produced an event.
+                # whether or not the line produced an event. BOTH sides feed
+                # the live combat ring: incoming for the dps gauge, outgoing
+                # because "what did my guns do" is the row's other half.
                 if "(combat)" in ln:
                     self._ledger_combat(name, ln, fname, line_no)
+                    self._ring_combat(name, ln)
                 ev = self._parse_line(name, ln)
                 if ev is None:
                     # Damage lines are data, not alerts: they must travel even
@@ -1350,6 +1407,27 @@ class Engine:
             entry["lines"] = 0
             entry["bytes"] = 0
 
+    def _ring_combat(self, character: str, line: str):
+        """Feed the per-pilot combat ring from one raw (combat) line.
+
+        The ring is the live counterpart of the combat ledger: same parse,
+        same both-sides coverage, but a rolling 60 s window instead of a
+        daily total. It must not raise alerts and must not fail a line the
+        ledger is happy with -- the gauge is a convenience, the ledger is
+        the record.
+        """
+        parsed = parse_damage_line(line)
+        if parsed is None:
+            return
+        m = LINE_RE.match(line)
+        ep = ts_to_epoch(m.group("ts")) if m else 0.0
+        # Old lines from a startup replay must not sit in a ring that is read
+        # against the wall clock: gauge code treats the newest event's age as
+        # liveness, and a two-day-old fight would read as "under fire".
+        if ep and time.time() - ep > COMBAT_WINDOW_S:
+            return
+        self.char(character).note_damage(ep, parsed[0], parsed[2], parsed[1])
+
     def _parse_line(self, character: str, line: str):
         m = LINE_RE.match(line)
         if not m:
@@ -1446,9 +1524,14 @@ class Engine:
         return None
 
     def _parse_combat(self, character: str, m):
-        """Incoming aggression only. Outgoing lines say 'N to X' and never
-        match. is_player uses the Name[CORP](Ship) rendering; plain-named
-        NPC rats stay is_player=False and are never alerted on."""
+        """Aggression against you, plus the outgoing line the same second.
+
+        Outgoing damage says 'N to Target - weapon - result'; it is ledger
+        material and the row wants it, but it must never count as aggression
+        against the pilot, which is why only the incoming half can become an
+        alert-bearing CombatEvent. Routed through parse_damage_line so the
+        ledger and the live ring share one reader, not two half-readers.
+        """
         msg = TAG_RE.sub("", m.group("msg")).strip()
         dm = COMBAT_DMG_RE.match(msg)
         who, kind = None, None

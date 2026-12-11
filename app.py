@@ -44,6 +44,7 @@ from PySide6.QtWidgets import (QApplication, QComboBox, QDialog,
                                QVBoxLayout, QWidget, QCheckBox)
 
 from engine import (Engine, MiningEvent, HoldFullEvent, UnknownOreEvent,
+                   PLAYER_ATTACKER_RE,
                     CombatEvent, DroneStopEvent, CrystalBrokenEvent,
                     fastest_rock, ts_to_epoch)
 from critstats import CritCounter
@@ -359,6 +360,8 @@ QTabBar::tab {
     border-top-left-radius: 4px; border-top-right-radius: 4px;
 }
 QTabBar::tab:selected { background: #404249; color: #ffffff; }
+QLabel#combatLine { color: #e6c07b; font-size: 11px; }
+QLabel#combatLine.fired { color: #f2757b; font-size: 12px; font-weight: 600; }
 QTreeWidget {
     background: #1e1f22; alternate-background-color: #232428;
     border: 1px solid #1e1f22; border-radius: 4px;
@@ -1302,6 +1305,49 @@ class CharRow(QWidget):
         self.rock.setObjectName("rockLine")
         self.rock.setVisible(False)
         lay.addWidget(self.rock)
+        # Combat line: exists only while a fight happens (spec-wise the same
+        # as the rock line -- a feature that appears on use), because a quiet
+        # pilot should look quiet, not armed.
+        self.combat = QLabel("")
+        self.combat.setObjectName("combatLine")
+        self.combat.setWordWrap(True)
+        self.combat.setVisible(False)
+        lay.addWidget(self.combat)
+
+    def update_combat(self, dps_fn, top_fn, under_fire_fn):
+        """Read the engine's combat ring and show it -- or hide the line.
+
+        Everything is pulled through callables on purpose: the row must not
+        reach into time.time() itself, or tests of a frozen clock become
+        impossible. A pilot with no damage in the window stays silent.
+        """
+        dps_in = dps_fn("in", 60)
+        dps_out = dps_fn("out", 60)
+        if dps_in <= 0 and dps_out <= 0:
+            self.combat.setVisible(False)
+            return
+        who, amt = top_fn("in", 60)
+        # Fired-but-quiet outranks quiet-but-hit: the interesting question for
+        # a row is "is my pilot shooting or being shot", and NPC taps read
+        # smaller than the pilot's own guns.
+        parts = []
+        if dps_in > 0:
+            parts.append(f"← {dps_in:.0f} dps")
+        if dps_out > 0:
+            parts.append(f"→ {dps_out:.0f} dps")
+        line = " · ".join(parts)
+        if who and amt:
+            line += f" — top {who} ({amt:,})"
+        under = under_fire_fn()
+        self.combat.setText(line)
+        self.combat.setProperty("fired", "true" if under else "false")
+        self.combat.style().unpolish(self.combat)
+        self.combat.style().polish(self.combat)
+        self.combat.setToolTip(
+            "Damage over the last 60 s, from the gamelog's (combat) lines. "
+            "Arrow directions: ← incoming, → outgoing. Live only "
+            "while the fight is on the screen's side.")
+        self.combat.setVisible(True)
 
     ROCK_WARN_S = 60.0    # soft alert threshold (spec D6)
     ROCK_CRIT_S = 20.0
@@ -2863,6 +2909,15 @@ class MainWindow(QMainWindow):
         self.status.setWordWrap(True)
         v.addWidget(self.status)
 
+        # Fleet combat strip: one line for the whole window, quiet when the
+        # fleet is quiet. Mirrors the header's role -- a summary, not data --
+        # but for "are we in a fight" instead of "are the holds filling".
+        self.combat_strip = QLabel("")
+        self.combat_strip.setObjectName("combatLine")
+        self.combat_strip.setWordWrap(True)
+        self.combat_strip.setVisible(False)
+        v.addWidget(self.combat_strip)
+
         self.rows_box = QVBoxLayout()
         self.rows_box.setSpacing(6)
         wrap = QWidget()
@@ -3824,9 +3879,55 @@ class MainWindow(QMainWindow):
             row.update_rock(c.target, c.rock_remaining(), c.rock_eta_s(),
                             self.disp(c.name), c.rock_status(),
                             c.mining_ore())
+            row.update_combat(c.combat_dps, c.combat_top,
+                              c.combat_under_fire)
             self._rock_alert(c)
         if reorder:
             self._applied_order = wanted
+        self._update_combat_strip()
+
+    def _update_combat_strip(self):
+        """The header strip: what the fleet is shooting and being shot by.
+
+        Aggregated across every tracked pilot so one line can answer "are we
+        in a fight, and who started it" without scanning twelve rows. Hidden
+        entirely when no pilot has combat inside the window -- an empty strip
+        reads more honestly than a zeroed gauge.
+        """
+        now = time.time()
+        in_dps = out_dps = 0.0
+        attackers: dict[str, int] = {}
+        pvp = False
+        for c in self.engine.chars.values():
+            in_dps += c.combat_dps("in", 60)
+            out_dps += c.combat_dps("out", 60)
+            for ep, d, amt, who in c.combat_events:
+                if d != "in" or now - ep > 60:
+                    continue
+                attackers[who] = attackers.get(who, 0) + amt
+                if PLAYER_ATTACKER_RE.search(who):
+                    pvp = True
+        if in_dps < 1 and out_dps < 1:
+            if self.combat_strip.isVisible():
+                self.combat_strip.setVisible(False)
+            return
+        top = max(attackers.items(), key=lambda kv: kv[1]) if attackers \
+            else ("", 0)
+        text = (f"⚔ fleet combat — in {in_dps:.0f} dps · "
+                f"out {out_dps:.0f} dps")
+        if top[0]:
+            text += f" — top {top[0]} ({top[1]:,})"
+        self.combat_strip.setText(text)
+        prop = "pvp" if pvp else "npc"
+        self.combat_strip.setProperty("fired", "true" if pvp else "false")
+        self.combat_strip.setToolTip(
+            "Fleet-wide combat over the last 60 s, from every character's "
+            "gamelog. " + ("PLAYER FIRE -- check the rows and the log. "
+                           if pvp else "NPC damage only."))
+        f = self.combat_strip.font()
+        f.setBold(pvp)
+        self.combat_strip.setFont(f)
+        self.combat_strip.setVisible(True)
 
         # who fills up first at current mining rates?
         etas = [(c.eta_full_s(), c) for c in chars]
