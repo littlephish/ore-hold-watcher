@@ -3344,6 +3344,7 @@ class MainWindow(QMainWindow):
                 best = (name, state)
         sink_cap = float(self.settings.data.get("sink_capacity_m3")
                          or ORCA_SINK_M3)
+        sink_name = sink_label(self.settings)
         sink_pct = (self.engine.transfer_sink_m3 / sink_cap * 100.0
                     if sink_cap > 0 else 0.0)
         # The Orca can be the real blocker before any single miner is: if
@@ -3381,15 +3382,11 @@ class MainWindow(QMainWindow):
         # The hauler's accumulated transfers ride along as a pseudo-pilot:
         # the desk panel that shows every miner's fill should also show the
         # hold that actually blocks the fleet first.
-        sink_pct = (self.engine.transfer_sink_m3 /
-                    float(self.settings.data.get("sink_capacity_m3")
-                          or ORCA_SINK_M3) * 100.0)
-        sink_name = sink_label(self.settings)
         per[sink_name] = {
             "pct": f"{sink_pct:.0f}",
             "m3": f"{self.engine.transfer_sink_m3:.0f}",
             "cap": (f"{float(self.settings.data.get('sink_capacity_m3') or ORCA_SINK_M3):.0f}"),
-            "pilot": ORCA_SINK_NAME[:40],
+            "pilot": sink_name[:40],
             "eta": "",
         }
         for name, state in self.engine.chars.items():
