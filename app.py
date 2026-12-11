@@ -44,6 +44,7 @@ from PySide6.QtWidgets import (QApplication, QComboBox, QDialog, QFrame,
                                QVBoxLayout, QWidget, QCheckBox)
 
 from engine import (Engine, MiningEvent, HoldFullEvent, UnknownOreEvent,
+                    BoostEvent,
                    PLAYER_ATTACKER_RE,
                     CombatEvent, DroneStopEvent, CrystalBrokenEvent,
                     fastest_rock, ts_to_epoch)
@@ -277,6 +278,7 @@ DEFAULT_SETTINGS = {
     "combat_alert_enabled": False,  # scan/alert on PLAYER aggression (never NPC)
     "combat_alert_cooldown_s": 120,  # per-pilot cooldown between combat alerts
     "drone_alert_enabled": False,   # alert when mining drones stop (rock depleted)
+    "boost_alert_enabled": True,    # alert when fleet boost rings go silent/out
     "drone_alert_cooldown_s": 30,   # debounce a whole flight stopping at once
     "ledger_enabled": True,        # daily per-character mined-ore ledger
     "ledger_fetch_prices": True,   # Jita prices via Fuzzwork for ISK (on)
@@ -2885,6 +2887,7 @@ class SettingsDialog(DarkDialog):
         self.s["combat_alert_enabled"] = self.combat_on.isChecked()
         self.s["combat_alert_cooldown_s"] = self.combat_cd.value()
         self.s["drone_alert_enabled"] = self.drone_on.isChecked()
+        self.s["boost_alert_enabled"] = self.boost_on.isChecked()
         self.s["close_before_downtime"] = self.dt_close.isChecked()
         self.s["close_minutes_before"] = self.dt_lead.value()
         self.s["notify_popup"] = self.m_popup.isChecked()
@@ -3131,6 +3134,7 @@ class MainWindow(QMainWindow):
             self._last_update_check = time.time()
         self._last_alert_ts = 0.0     # rate limiter for threshold alerts
         self._combat_alerted: dict[str, float] = {}  # per-pilot combat cooldown
+        self._boost_alerted: dict[str, bool] = {}    # pilot -> boost currently flagged
         self._drone_alerted: dict[str, float] = {}   # per-pilot drone cooldown
         self._crystal_alerted: dict[str, float] = {}  # per-pilot crystal cooldown
         # per-pilot crystals destroyed and not yet acknowledged by a click
@@ -3851,6 +3855,32 @@ class MainWindow(QMainWindow):
             u.check_async()
 
     # -- time-in-state accounting -----------------------------------------------
+    def _check_boost_alert(self) -> None:
+        """Watch the fleet boosters: a charge-run-out line or a silent ring
+        is worth one alert, re-armed the moment bursts start flowing again.
+
+        Only pilots with a boost ring count as boosters - a miner who never
+        ran bursts can't go dark. Rate-limited by allclear re-arm, not a
+        cooldown timer, so a flapping module can't spam.
+        """
+        if not self.settings.data.get("boost_alert_enabled", True):
+            return
+        active = [c for c in self.engine.chars.values() if c.boost_events]
+        if not active:
+            self._boost_alerted.clear()
+            return
+        for c in active:
+            state, recips = c.boost_state()
+            flagged = self._boost_alerted.get(c.name, False)
+            if state == "expired" and not flagged:
+                self._boost_alerted[c.name] = True
+                self.request_alert(
+                    f"⚡ {self.disp(c.name)} - fleet boost DOWN: burst "
+                    f"charges ran out (reach was {recips})")
+            elif state == "boosting" and flagged:
+                # all-clear: bursts flow again; clears the flag silently
+                self._boost_alerted[c.name] = False
+
     def _accrue_activity(self, is_closed) -> None:
         """Add the elapsed wall-clock since the last tick to each tracked
         pilot's current-state bucket for today (UTC). State priority:
@@ -3929,6 +3959,15 @@ class MainWindow(QMainWindow):
                     self.notifier.alert(
                         f"🚨 {ev.character} UNDER ATTACK - {ev.attacker}",
                         f"{ev.kind}\n{body}", payload)
+            if (isinstance(ev, BoostEvent) and ev.recipients == 0 and
+                    self.settings.data.get("boost_alert_enabled", True) and
+                    not self._boost_alerted.get(ev.character, False) and
+                    ev.character in self.engine.chars and
+                    now_utc - ts_to_epoch(ev.ts) < 120):
+                self._boost_alerted[ev.character] = True
+                self.request_alert(
+                    f"⚡ {self.disp(ev.character)} - boost burst out of "
+                    f"charges ({ev.module})")
             # mining drone stopped (asteroid depleted); debounced so a whole
             # flight returning on a dry rock is one alert. Tracked miners only.
             if (isinstance(ev, DroneStopEvent) and
@@ -4021,6 +4060,7 @@ class MainWindow(QMainWindow):
                     self._pending_resume.add(c.name)
                     self.request_alert(
                         f"⏸ {c.name} - no ore ticks for {int(gap // 60)} min")
+        self._check_boost_alert()
         self._accrue_activity(is_closed)
         self._flush_alert()          # send any alert the rate limiter held back
         self._check_downtime_close()
