@@ -4190,18 +4190,18 @@ def main():
     # Single instance: a second copy shows a second tray icon and a second
     # window reading the same gamelogs, and the two fight over the ledger.
     # Whatever respawns us (a watchdog, a session that lost count), the
-    # second copy must defer to the first and exit quietly.
-    from PySide6.QtNetwork import QLocalServer, QLocalSocket
-    probe = QLocalSocket()
-    probe.connectToServer("ore-hold-watcher-singleton")
-    if probe.waitForConnected(500):
-        probe.abort()
+    # second copy must defer to the first and exit quietly. QLocalServer's
+    # socket path follows each session's TMPDIR, so two launches from
+    # different shells never saw each other's lock -- an flock on a fixed
+    # path is the same for everyone.
+    import fcntl
+    lock_file = open("/tmp/ore-hold-watcher.lock", "w")
+    try:
+        fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
         log.info("another instance is running - exiting")
         sys.exit(0)
-    QLocalServer.removeServer("ore-hold-watcher-singleton")
-    server = QLocalServer()
-    server.listen("ore-hold-watcher-singleton")
-    guard_parent = {"ref": server}   # keep it alive for the process lifetime
+    log.info("instance lock acquired")
 
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
