@@ -1274,8 +1274,10 @@ class CharRow(QWidget):
         self.btn_reset.setFlat(True)
         self.btn_reset.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_reset.setToolTip(
-            "Reset (hold emptied) \u2014 zero this pilot's estimated fill, "
-            "without touching the others")
+            "Hold 0.8 s to reset (hold emptied) \u2014 zero this pilot's "
+            "estimated fill, without touching the others. A short click is "
+            "deliberately ignored: Qt replayed ghost presses on row "
+            "rebuilds.")
         self.btn_reset.setStyleSheet(
             "QPushButton { border: none; padding: 0; color: #949ba4; "
             "font-size: 13px; background: transparent; } "
