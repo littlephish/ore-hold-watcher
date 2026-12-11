@@ -1538,7 +1538,11 @@ class CharRow(QWidget):
             self.crystal.setVisible(True)
         else:
             self.crystal.setVisible(False)
-        txt = f"~{est:,.0f}/{cap:,.0f} m³"
+        # The volume is shown as the number it is. The tilde marked it as an
+        # estimate, but every number in this window is one: the anchor is
+        # always a measurement, and the ore since is counted from the log. A
+        # tilde on one of them and not the others read as doubt, not honesty.
+        txt = f"{est:,.0f}/{cap:,.0f} m³"
         if eta_s is not None:
             txt += f" · {fmt_eta(eta_s)}"
         self.amount.setText(txt)

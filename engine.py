@@ -553,13 +553,21 @@ class CharacterState:
             self.boost_events.popleft()
 
     def boost_state(self) -> tuple[str, int]:
-        """(state, recipients): 'boosting' / 'expired' / '-' plus the last
-        known recipients. 'boosting' while a burst fired within the ring."""
+        """(state, recipients): 'boosting' / 'expired' / '-'.
+
+        'boosting' only while the last burst (within the ring) actually
+        reached someone; an out-of-charges line (recipients 0) is read as
+        'expired' even though the event itself is fresh.
+        """
         if not self.boost_events:
             return "-", 0
         ep, recips = self.boost_events[-1]
-        return ("boosting", recips) if time.time() - ep <= BOOST_RING_S \
-            else ("expired", recips)
+        fresh = time.time() - ep <= BOOST_RING_S
+        if fresh and recips > 0:
+            return "boosting", recips
+        if recips == 0:
+            return "expired", 0
+        return "expired", recips
     # rolling (epoch, ore, units) for EVERY ore this pilot ticked - mined AND
     # residue. Rate history is a property of the ship, not of the rock, so it
     # is kept per ore and independent of any scan anchor: that is what lets a
