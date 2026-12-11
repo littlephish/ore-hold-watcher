@@ -939,6 +939,11 @@ class DarkDialog(QDialog):
     def showEvent(self, ev):
         super().showEvent(ev)
         style_titlebar(self)
+        # Reappearing from the tray: the periodic visual refresh was skipped
+        # while hidden (see refresh's isVisible gate), so the rows, the sink
+        # row and the combat strip can be stale right now. Zero the refresh
+        # timestamp: the next tick repaints everything immediately.
+        self._last_refresh = 0.0
 
 
 def fmt_eta(seconds: float) -> str:
