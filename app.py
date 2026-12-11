@@ -3859,6 +3859,9 @@ class MainWindow(QMainWindow):
             u.check_async()
 
     # -- time-in-state accounting -----------------------------------------------
+    # pilot -> boost chip latched DOWN (cleared when bursts return)
+    _boost_down: dict[str, bool] = {}
+
     def _check_boost_alert(self) -> None:
         """Watch the fleet boosters: a charge-run-out line or a silent ring
         is worth one alert, re-armed the moment bursts start flowing again.
@@ -3884,6 +3887,15 @@ class MainWindow(QMainWindow):
             elif state == "boosting" and flagged:
                 # all-clear: bursts flow again; clears the flag silently
                 self._boost_alerted[c.name] = False
+        # Mirror the crystal chip's persistence: a pilot whose boost went
+        # down keeps the orange chip on his row until bursts return -- the
+        # ring alone fades in 2 minutes, which is easy to miss.
+        for c in active:
+            state, _ = c.boost_state()
+            if state == "expired":
+                self._boost_down[c.name] = True
+            elif state == "boosting":
+                self._boost_down.pop(c.name, None)
 
     def _accrue_activity(self, is_closed) -> None:
         """Add the elapsed wall-clock since the last tick to each tracked
@@ -4180,6 +4192,9 @@ class MainWindow(QMainWindow):
             row.update_combat(c.combat_dps, c.combat_top,
                               c.combat_under_fire)
             bstate, brecips = c.boost_state()
+            if self._boost_down.get(c.name):
+                # latched DOWN: keep the chip orange until bursts return
+                bstate = "expired"
             row.update_boost(bstate, brecips)
             self._rock_alert(c)
         self._update_sink_row()
