@@ -2490,6 +2490,28 @@ class SettingsDialog(DarkDialog):
         self.ntfy_topic.setPlaceholderText("your-secret-topic-name")
         self.test_btn = QPushButton("Send test alert")
 
+        # MQTT: the same idea as ntfy, but for a screen instead of a phone.
+        # Empty host disables it, so an untouched profile keeps the watcher
+        # entirely local.
+        self.mqtt_host = QLineEdit(str(settings["mqtt_host"]))
+        self.mqtt_host.setPlaceholderText("192.168.1.72 (empty = off)")
+        self.mqtt_port = QSpinBox()
+        self.mqtt_port.setRange(1, 65535)
+        self.mqtt_port.setValue(int(settings["mqtt_port"] or 1883))
+        self.mqtt_user = QLineEdit(str(settings["mqtt_user"]))
+        self.mqtt_pass = QLineEdit(str(settings["mqtt_pass"]))
+        self.mqtt_pass.setEchoMode(QLineEdit.Password)
+        self.mqtt_prefix = QLineEdit(str(settings["mqtt_prefix"]))
+        self.mqtt_prefix.setPlaceholderText("eve/hold")
+        self.mqtt_test = QPushButton("Publish a test now")
+        self.mqtt_test.clicked.connect(self._mqtt_test_clicked)
+        self.mqtt_note = QLabel(
+            "Publishes the fullest hold (fill %, volume, pilot, time to full) "
+            "and listens for a reset from the screen. Announced to Home "
+            "Assistant, so an EspControl panel finds the entities by itself.")
+        self.mqtt_note.setWordWrap(True)
+        self.mqtt_note.setStyleSheet("color: #949ba4;")
+
         # downtime auto-close
         self.dt_close = QCheckBox("Force-close all EVE clients before daily "
                                   "downtime (11:00 UTC cluster shutdown)")
@@ -2581,6 +2603,15 @@ class SettingsDialog(DarkDialog):
         af.addRow(self.m_ntfy)
         af.addRow("ntfy topic:", self.ntfy_topic)
         af.addRow(self.test_btn)
+
+        af.addRow(QLabel("<b>MQTT (small screen)</b>"))
+        af.addRow("Broker:", self.mqtt_host)
+        af.addRow("Port:", self.mqtt_port)
+        af.addRow("User:", self.mqtt_user)
+        af.addRow("Password:", self.mqtt_pass)
+        af.addRow("Topic prefix:", self.mqtt_prefix)
+        af.addRow(self.mqtt_test)
+        af.addRow(self.mqtt_note)
         tabs.addTab(al, "Alerts")
 
         dt = QWidget()
@@ -2631,6 +2662,38 @@ class SettingsDialog(DarkDialog):
         if d:
             self.log_dir.setText(d)
 
+    def _mqtt_test_clicked(self):
+        """Publish one discovery + state message with the values in the form.
+
+        Uses the dialog's own fields, not the saved settings: the point of a
+        test button is to check what you just typed, before saving it.
+        """
+        try:
+            import mqtt_bridge
+
+            cfg = {
+                "host": self.mqtt_host.text().strip(),
+                "port": int(self.mqtt_port.value()),
+                "username": self.mqtt_user.text().strip(),
+                "password": self.mqtt_pass.text(),
+                "prefix": self.mqtt_prefix.text().strip() or "eve/hold",
+            }
+            if not cfg["host"]:
+                self.mqtt_note.setText("No broker set: nothing to test.")
+                return
+            ok, err = mqtt_bridge.publish_discovery(cfg)
+            if not ok:
+                self.mqtt_note.setText(f"Discovery failed: {err}")
+                return
+            ok, err = mqtt_bridge.publish_hold(cfg, {
+                "pct": "42", "m3": "18060", "cap": "43000",
+                "pilot": "test", "eta": "7"})
+            self.mqtt_note.setText(
+                "Published a test (42 %) — check the screen or your MQTT client."
+                if ok else f"Publish failed: {err}")
+        except Exception as exc:                  # noqa: BLE001
+            self.mqtt_note.setText(f"MQTT test error: {exc}")
+
     def apply(self):
         self.s["log_dir"] = self.log_dir.text()
         self.s["threshold_pct"] = self.threshold.value()
@@ -2653,6 +2716,11 @@ class SettingsDialog(DarkDialog):
         self.s["discord_mention_id"] = self.mention_id.text().strip()
         self.s["notify_ntfy"] = self.m_ntfy.isChecked()
         self.s["ntfy_topic"] = self.ntfy_topic.text().strip()
+        self.s["mqtt_host"] = self.mqtt_host.text().strip()
+        self.s["mqtt_port"] = int(self.mqtt_port.value())
+        self.s["mqtt_user"] = self.mqtt_user.text().strip()
+        self.s["mqtt_pass"] = self.mqtt_pass.text()
+        self.s["mqtt_prefix"] = self.mqtt_prefix.text().strip() or "eve/hold"
         self.s["always_on_top"] = self.ontop.isChecked()
         self.s["privacy_mode"] = self.privacy.isChecked()
         self.s["compressed_leaves_hold"] = self.comp_out.isChecked()
@@ -2730,24 +2798,9 @@ class MainWindow(QMainWindow):
         # MQTT bridge: publish the hold fill, listen for a reset from the screen.
         self.mqtt_cfg = None
         self.mqtt_reset = None
-        try:
-            import mqtt_bridge
-
-            cfg = mqtt_bridge.load_config(self.settings.data)
-            if cfg:
-                self.mqtt_cfg = cfg
-                self.mqtt_reset = mqtt_bridge.ResetListener(
-                    cfg, self._mqtt_reset).start()
-                self._mqtt_timer = QTimer(self)
-                self._mqtt_timer.timeout.connect(self._mqtt_publish)
-                self._mqtt_timer.start(10000)
-                ok, err = mqtt_bridge.publish_discovery(cfg)
-                if not ok:
-                    log.warning("mqtt discovery failed: %s", err)
-                self._mqtt_publish()
-                log.info("mqtt: bridge on %s (%s)", cfg["host"], cfg["prefix"])
-        except Exception as exc:                      # noqa: BLE001
-            log.warning("mqtt bridge not started: %s", exc)
+        self._mqtt_timer = QTimer(self)
+        self._mqtt_timer.timeout.connect(self._mqtt_publish)
+        self.start_mqtt_bridge()
         # Crit rate per pilot, from a second cursor over the same logs (the
         # engine only keeps one global crit counter, all pilots mixed).
         self.crit_counter = CritCounter(watch_dir)
@@ -3094,6 +3147,38 @@ class MainWindow(QMainWindow):
         self.engine.reset(name)
         self.refresh()
 
+    def start_mqtt_bridge(self):
+        """Start (or restart) the bridge from the current settings.
+
+        Called at startup and again when the settings dialog is accepted: a
+        broker typed in a form must take effect without relaunching the app.
+        """
+        try:
+            import mqtt_bridge
+        except ImportError:
+            return
+        if self.mqtt_reset is not None:
+            self.mqtt_reset.stop()
+            self.mqtt_reset = None
+        self._mqtt_timer.stop()
+        self.mqtt_cfg = mqtt_bridge.load_config(self.settings.data)
+        if not self.mqtt_cfg:
+            self.mqtt_cfg = None
+            log.info("mqtt: no broker configured, bridge idle")
+            return
+        try:
+            self.mqtt_reset = mqtt_bridge.ResetListener(
+                self.mqtt_cfg, self._mqtt_reset).start()
+            self._mqtt_timer.start(10000)
+            ok, err = mqtt_bridge.publish_discovery(self.mqtt_cfg)
+            if not ok:
+                log.warning("mqtt discovery failed: %s", err)
+            self._mqtt_publish()
+            log.info("mqtt: bridge on %s (%s)",
+                     self.mqtt_cfg["host"], self.mqtt_cfg["prefix"])
+        except Exception as exc:                      # noqa: BLE001
+            log.warning("mqtt bridge not started: %s", exc)
+
     # -- MQTT bridge to a small screen ---------------------------------------
     def _mqtt_publish(self):
         """Publish the fullest hold: the one that will block first.
@@ -3310,6 +3395,7 @@ class MainWindow(QMainWindow):
                 self.settings["drone_alert_enabled"])
             self.engine.ledger_enabled = bool(
                 self.settings["ledger_enabled"])
+            self.start_mqtt_bridge()
             self.apply_on_top()
             self.show()
             self.refresh()
