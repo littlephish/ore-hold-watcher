@@ -1518,6 +1518,7 @@ class CharRow(QWidget):
         m.addAction("Reset (hold emptied)", lambda: self.main.reset_char(self.name))
         m.addAction("Set current m³…", lambda: self.main.calibrate_char(self.name))
         m.addAction("Set capacity…", lambda: self.main.capacity_char(self.name))
+        m.addAction("Set ship…", lambda: self.main.ship_char(self.name))
         m.addSeparator()
         m.addAction("Paste survey scan…",
                     lambda: ScanPasteDialog(self.main, self.name).exec())
@@ -3538,6 +3539,33 @@ class MainWindow(QMainWindow):
             self.engine.calibrate(name, val)
             self.refresh()
 
+    HAULER_SHIPS = {"Orca", "Porpoise", "Rorqual", "Bowhead"}
+
+    def ship_char(self, name: str):
+        """Bind a ship profile: its ore hold size becomes the capacity, and
+        the ship kind decides the compression semantics (a hauler keeps
+        compressed ore in hold; a miner unloads). Persisted per character."""
+        c = self.engine.char(name)
+        names = [ship for ship, *_ in SHIP_ORE_HOLDS] + ["(none)"]
+        ship, ok = QInputDialog.getItem(
+            self, "Set ship", f"Ship flown by {self.disp(name)}:",
+            names, 0, False)
+        if not ok or ship == "(none)":
+            return
+        entry = next((e for e in SHIP_ORE_HOLDS if e[0] == ship), None)
+        if not entry:
+            return
+        _, cap_v, cap_maxv, skill = entry
+        skill_known = not skill
+        self.engine.set_ship(name, ship, cap_maxv if skill_known else cap_v)
+        # The engine's hauler semantics key on sink_pilot; sync it when the
+        # chosen ship IS a hauler (only one hauler per fleet makes sense).
+        if ship in self.HAULER_SHIPS:
+            self.settings.data["sink_pilot"] = name
+            self.settings.save()
+        self.engine.sink_pilot = str(self.settings.data.get("sink_pilot") or "")
+        self.refresh()
+
     def capacity_char(self, name: str):
         c = self.engine.char(name)
         val, ok = QInputDialog.getDouble(
@@ -4058,7 +4086,8 @@ class MainWindow(QMainWindow):
                 arm = "idle"
             else:
                 arm = "standby"
-            row.lbl.setText(self.disp(c.name))
+            ship_tag = f" · {c.ship}" if getattr(c, "ship", "") else ""
+            row.lbl.setText(self.disp(c.name) + ship_tag)
             row.update_state(c.est_m3, c.capacity, c.eta_full_s(), arm,
                              self._crit_for(c.name),
                              self._crystal_down.get(c.name))

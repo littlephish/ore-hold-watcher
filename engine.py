@@ -505,6 +505,13 @@ class CharacterState:
     idle_notified: bool = True
     # scanned-rock countdown (see TargetRock); persisted via save_state
     target: "TargetRock | None" = None
+    # The ship this pilot flies: selects the ore-hold profile (capacity and
+    # semantics: a hauler compresses in hold, a miner compresses to unload).
+    # Persisted via save_state; empty = no profile set yet.
+    ship: str = ""
+    # Unknown keys from newer state files survive a read-modify-write cycle:
+    # an older process must not erase fields it doesn't know about.
+    extra_state: dict = field(default_factory=dict)
     # rolling (epoch, ore, units) for EVERY ore this pilot ticked - mined AND
     # residue. Rate history is a property of the ship, not of the rock, so it
     # is kept per ore and independent of any scan anchor: that is what lets a
@@ -892,7 +899,13 @@ class Engine:
                 notified=bool(d.get("notified", False)),
                 anchor_ts=str(d.get("anchor_ts", "")),
                 anchor_m3=anchor_m3,
+                ship=str(d.get("ship", "")),
             )
+            KNOWN = {"capacity", "last_event", "notified", "anchor_ts",
+                     "anchor_m3", "ship", "target"}
+            extra = {k: v for k, v in d.items() if k not in KNOWN}
+            if extra:
+                self.chars[name].extra_state = extra
             td = d.get("target")
             if isinstance(td, dict) and td.get("ore"):
                 self.chars[name].target = TargetRock(
@@ -911,7 +924,8 @@ class Engine:
         for c in self.chars.values():
             d = {"capacity": c.capacity, "last_event": c.last_event,
                  "notified": c.notified, "anchor_ts": c.anchor_ts,
-                 "anchor_m3": c.anchor_m3}
+                 "anchor_m3": c.anchor_m3, "ship": getattr(c, "ship", "")}
+            d.update(getattr(c, "extra_state", {}))
             if c.target:
                 # Only the ANCHOR is persisted, exactly like anchor_ts /
                 # anchor_m3 for the hold. depleted_units is a running total of
@@ -1303,6 +1317,15 @@ class Engine:
         c = self.char(name)
         c.capacity = max(1.0, float(m3))
         self.save_state()
+
+    def set_ship(self, name: str, ship: str, capacity: float) -> None:
+        """Bind a ship profile: stores the name and applies its hold size."""
+        c = self.char(name)
+        c.ship = str(ship)
+        c.capacity = max(1.0, float(capacity))
+        self.save_state()
+        log.info("ship profile: %s -> %s (hold %.0f m3)", name, ship,
+                 c.capacity)
 
     def remove(self, name: str):
         self.chars.pop(name, None)
