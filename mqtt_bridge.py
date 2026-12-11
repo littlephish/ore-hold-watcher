@@ -14,6 +14,7 @@ one the kiln panel talks to.
 from __future__ import annotations
 
 import json
+import re
 import socket
 import struct
 import threading
@@ -75,6 +76,59 @@ def _open(cfg: dict, client_id: str) -> socket.socket:
         sock.close()
         raise OSError("broker refused the connection")
     return sock
+
+
+def slug(name: str) -> str:
+    """HA-safe identity for a pilot name: 'miner2' -> 'miner2_slug'."""
+    return re.sub(r"[^a-z0-9]+", "_", str(name).lower()).strip("_") or "pilot"
+
+
+def publish_pilots(cfg: dict, pilots: dict) -> tuple[bool, str]:
+    """Publish each pilot's own hold under eve/pilot/<slug>/.
+
+    The aggregate topic answers "which hold fills first"; a page per miner
+    answers "how is mine doing", which is a different question and needs its
+    own numbers.
+    """
+    prefix = (cfg.get("prefix") or "eve/hold").rstrip("/")
+    root = prefix.rsplit("/", 1)[0] if "/" in prefix else "eve"
+    try:
+        sock = _open(cfg, cfg.get("client_id", "ore-hold-watcher") + "-pilots")
+        for name, values in pilots.items():
+            base = f"{root}/pilot/{slug(name)}"
+            for key, value in values.items():
+                sock.sendall(_publish(f"{base}/{key}", value))
+        sock.sendall(b"\xe0\x00")
+        sock.close()
+        return True, ""
+    except OSError as exc:
+        return False, str(exc)[:80]
+
+
+def pilot_discovery(pilots) -> list:
+    """Discovery entries for each pilot, built from the names at hand."""
+    entries = []
+    for name, label in pilots:
+        key = slug(name)
+        base = f"eve/pilot/{key}"
+        entries += [
+            ("sensor", f"eve_pilot_{key}_fill", {
+                "name": f"{label} hold fill", "unit_of_measurement": "%",
+                "state_class": "measurement", "icon": "mdi:pickaxe",
+                "state_topic": f"{base}/pct"}),
+            ("sensor", f"eve_pilot_{key}_volume", {
+                "name": f"{label} hold volume", "unit_of_measurement": "m³",
+                "state_class": "measurement", "icon": "mdi:cube-outline",
+                "state_topic": f"{base}/m3"}),
+            ("sensor", f"eve_pilot_{key}_eta", {
+                "name": f"{label} full in", "unit_of_measurement": "min",
+                "icon": "mdi:timer-sand", "state_topic": f"{base}/eta"}),
+            ("button", f"eve_pilot_{key}_reset", {
+                "name": f"Reset {label}", "icon": "mdi:restore",
+                "command_topic": "eve/hold/reset",
+                "payload_press": str(name)[:40]}),
+        ]
+    return entries
 
 
 def publish_hold(cfg: dict, values: dict) -> tuple[bool, str]:
@@ -206,7 +260,7 @@ DISCOVERY = [
 ]
 
 
-def publish_discovery(cfg: dict) -> tuple[bool, str]:
+def publish_discovery(cfg: dict, pilots=()) -> tuple[bool, str]:
     """Announce every entity to Home Assistant, retained.
 
     Retained so HA re-creates them after a restart without waiting for the
@@ -215,7 +269,7 @@ def publish_discovery(cfg: dict) -> tuple[bool, str]:
     """
     try:
         sock = _open(cfg, cfg.get("client_id", "ore-hold-watcher") + "-disc")
-        for kind, key, body in DISCOVERY:
+        for kind, key, body in list(DISCOVERY) + pilot_discovery(pilots):
             payload = dict(body)
             payload["unique_id"] = key
             payload.setdefault("availability_topic", "eve/hold/online")

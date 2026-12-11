@@ -1037,7 +1037,10 @@ class Engine:
             self.chars[name] = CharacterState(name=name, capacity=self.default_capacity)
         return self.chars[name]
 
-    def reset(self, name: str):
+    def reset(self, name: str):   # ORIGIN instrumentation
+        import logging, traceback
+        logging.getLogger("orewatcher.engine").info(
+            "RESET %s from:\n%s", name, "".join(traceback.format_stack()[-4:-1]))
         c = self.char(name)
         c.est_m3 = 0.0
         c.anchor_ts = now_ts()

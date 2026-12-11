@@ -2798,6 +2798,8 @@ class MainWindow(QMainWindow):
         # MQTT bridge: publish the hold fill, listen for a reset from the screen.
         self.mqtt_cfg = None
         self.mqtt_reset = None
+        self._mqtt_roster = ()
+        self._started_at = time.time()
         self._mqtt_timer = QTimer(self)
         self._mqtt_timer.timeout.connect(self._mqtt_publish)
         self.start_mqtt_bridge()
@@ -3144,6 +3146,10 @@ class MainWindow(QMainWindow):
         self._crystal_down.pop(name, None)
 
     def reset_char(self, name: str):
+        warmup = getattr(self, "_started_at", None)
+        if warmup is not None and (time.time() - warmup) < 8.0:
+            log.warning("reset for %s ignored: startup grace window", name)
+            return
         self.engine.reset(name)
         self.refresh()
 
@@ -3170,6 +3176,7 @@ class MainWindow(QMainWindow):
             self.mqtt_reset = mqtt_bridge.ResetListener(
                 self.mqtt_cfg, self._mqtt_reset).start()
             self._mqtt_timer.start(10000)
+            self._mqtt_roster = ()
             ok, err = mqtt_bridge.publish_discovery(self.mqtt_cfg)
             if not ok:
                 log.warning("mqtt discovery failed: %s", err)
@@ -3211,6 +3218,28 @@ class MainWindow(QMainWindow):
         ok, error = mqtt_bridge.publish_hold(self.mqtt_cfg, values)
         if not ok:
             log.warning("mqtt publish failed: %s", error)
+
+        # One page per miner: each pilot gets its own numbers, because the
+        # aggregate answers "which hold blocks first", not "how is mine doing".
+        per = {}
+        for name, state in self.engine.chars.items():
+            if not name or name not in self.engine.chars:
+                continue
+            eta = state.eta_full_s()
+            per[name] = {
+                "pct": f"{state.pct:.0f}",
+                "m3": f"{state.est_m3:.0f}",
+                "cap": f"{state.capacity:.0f}",
+                "pilot": name[:40],
+                "eta": "" if eta is None else f"{eta / 60.0:.0f}",
+            }
+        if per:
+            mqtt_bridge.publish_pilots(self.mqtt_cfg, per)
+            roster = tuple(sorted((n, n) for n in per))
+            if roster != self._mqtt_roster:
+                mqtt_bridge.publish_discovery(self.mqtt_cfg, roster)
+                self._mqtt_roster = roster
+                log.info("mqtt: %d pilot page(s) announced", len(roster))
 
     def _mqtt_reset(self, payload: str):
         """A reset came from the screen. Runs on the listener thread."""
