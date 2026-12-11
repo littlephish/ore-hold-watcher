@@ -236,6 +236,13 @@ DEFAULT_SETTINGS = {
     # entirely local, which is its default promise.
     "forward_url": "",
     "forward_token": "",
+    # Optional MQTT bridge for a small screen (kiln panel, ESP32...). Empty host
+    # means no bridge: the watcher stays entirely local.
+    "mqtt_host": "",
+    "mqtt_port": 1883,
+    "mqtt_user": "",
+    "mqtt_pass": "",
+    "mqtt_prefix": "eve/hold",
     "lookback_hours": 24,
     "always_on_top": False,
     "privacy_mode": False,   # hide folder path + anonymize names (for sharing)
@@ -2719,6 +2726,28 @@ class MainWindow(QMainWindow):
                 forward_url, str(self.settings.data.get("forward_token") or "") or None
             ).start()
             self.engine.forwarder = self.forwarder
+
+        # MQTT bridge: publish the hold fill, listen for a reset from the screen.
+        self.mqtt_cfg = None
+        self.mqtt_reset = None
+        try:
+            import mqtt_bridge
+
+            cfg = mqtt_bridge.load_config(self.settings.data)
+            if cfg:
+                self.mqtt_cfg = cfg
+                self.mqtt_reset = mqtt_bridge.ResetListener(
+                    cfg, self._mqtt_reset).start()
+                self._mqtt_timer = QTimer(self)
+                self._mqtt_timer.timeout.connect(self._mqtt_publish)
+                self._mqtt_timer.start(10000)
+                ok, err = mqtt_bridge.publish_discovery(cfg)
+                if not ok:
+                    log.warning("mqtt discovery failed: %s", err)
+                self._mqtt_publish()
+                log.info("mqtt: bridge on %s (%s)", cfg["host"], cfg["prefix"])
+        except Exception as exc:                      # noqa: BLE001
+            log.warning("mqtt bridge not started: %s", exc)
         # Crit rate per pilot, from a second cursor over the same logs (the
         # engine only keeps one global crit counter, all pilots mixed).
         self.crit_counter = CritCounter(watch_dir)
@@ -3064,6 +3093,51 @@ class MainWindow(QMainWindow):
     def reset_char(self, name: str):
         self.engine.reset(name)
         self.refresh()
+
+    # -- MQTT bridge to a small screen ---------------------------------------
+    def _mqtt_publish(self):
+        """Publish the fullest hold: the one that will block first.
+
+        Several pilots mine at once, and a 4-inch screen shows one gauge.
+        Publishing the maximum is a decision, not a simplification: the pilot
+        about to be full is the only one that needs attention.
+        """
+        if not self.mqtt_cfg:
+            return
+        try:
+            import mqtt_bridge
+        except ImportError:
+            return
+        best = None
+        for name, state in self.engine.chars.items():
+            if best is None or state.pct > best[1].pct:
+                best = (name, state)
+        if best is None:
+            return
+        name, state = best
+        eta = state.eta_full_s()
+        values = {
+            "pct": f"{state.pct:.0f}",
+            "m3": f"{state.est_m3:.0f}",
+            "cap": f"{state.capacity:.0f}",
+            "pilot": name[:40],
+            "eta": "" if eta is None else f"{eta / 60.0:.0f}",
+        }
+        ok, error = mqtt_bridge.publish_hold(self.mqtt_cfg, values)
+        if not ok:
+            log.warning("mqtt publish failed: %s", error)
+
+    def _mqtt_reset(self, payload: str):
+        """A reset came from the screen. Runs on the listener thread."""
+        target = (payload or "").strip()
+        if target.lower() in ("all", "*"):
+            self.engine.reset_all()
+        elif target:
+            self.engine.reset(target)
+        else:
+            return
+        log.info("mqtt: hold reset for %s", target or "?")
+        self._mqtt_publish()
 
     def _rock_alert(self, c):
         """Soft, local-only warning that a rock is about to run dry (D6).
