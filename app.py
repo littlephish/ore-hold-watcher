@@ -1367,6 +1367,37 @@ class CharRow(QWidget):
         self.combat.setWordWrap(True)
         self.combat.setVisible(False)
         lay.addWidget(self.combat)
+        # COMBAT-MODE widgets: a DPS bar (out) with a small incoming bar.
+        # Hidden unless the window's view_mode is "combat" - same row real
+        # estate, two different answers.
+        self.cb_bar = QProgressBar()
+        self.cb_bar.setRange(0, 1000)
+        self.cb_bar.setTextVisible(False)
+        self.cb_bar.setFixedHeight(10)
+        self.cb_bar.setStyleSheet(
+            "QProgressBar { background: #313338; border: none; "
+            "border-radius: 3px; } QProgressBar::chunk { background: "
+            "#f2757b; border-radius: 3px; }")
+        self.cb_bar.setVisible(False)
+        self.cb_in_bar = QProgressBar()
+        self.cb_in_bar.setRange(0, 1000)
+        self.cb_in_bar.setTextVisible(False)
+        self.cb_in_bar.setFixedHeight(5)
+        self.cb_in_bar.setStyleSheet(
+            "QProgressBar { background: #313338; border: none; "
+            "border-radius: 2px; } QProgressBar::chunk { background: "
+            "#f0b232; border-radius: 2px; }")
+        self.cb_in_bar.setVisible(False)
+        self.cb_label = QLabel("")
+        self.cb_label.setObjectName("combatLine")
+        self.cb_label.setWordWrap(True)
+        self.cb_label.setVisible(False)
+        lay.addWidget(self.cb_bar)
+        lay.addWidget(self.cb_in_bar)
+        lay.addWidget(self.cb_label)
+        # the window drives the mode switch; the row follows
+        self.combat_widgets = [self.cb_bar, self.cb_in_bar, self.cb_label]
+        self.mining_widgets = [self.bar, self.rockbar, self.rock, self.combat]
 
     def _reset_press(self):
         self._pressed_at = time.time()
@@ -1414,6 +1445,28 @@ class CharRow(QWidget):
             "Arrow directions: ← incoming, → outgoing. Live only "
             "while the fight is on the screen's side.")
         self.combat.setVisible(True)
+
+    def mine_visible(self, visible: bool):
+        """Overwrite the mining widgets' visibility for combat mode."""
+        if visible:
+            return          # combat never re-enables them
+        for w in self.mining_widgets:
+            w.setVisible(False)
+
+    def set_mode(self, mode: str, fleet_dps: float = 0.0):
+        """Combat vs mining: each mode hides the other's widgets. The
+        miningwidgets' own setVisible calls (update_state / update_rock)
+        re-enable them when the data says so; the mode only sets the base.
+        """
+        combat = (mode == "combat")
+        for w in self.combat_widgets:
+            w.setVisible(False)
+        if combat:
+            self.cb_bar.setVisible(True)
+            self.cb_in_bar.setVisible(True)
+            self.btn_reset.setVisible(False)
+        else:
+            self.btn_reset.setVisible(True)
 
     def update_boost(self, state: str, recipients: int):
         """Fleet boost chip: green 'boosting N', orange 'charges out'."""
@@ -3041,6 +3094,17 @@ class MainWindow(QMainWindow):
         b_cfg = QPushButton("⚙")
         b_cfg.setFixedWidth(34)
         b_cfg.clicked.connect(self.open_settings)
+        # Mode switch: the same rows become a combat monitor when the fleet
+        # is shooting (FOB runs) and a hold monitor when it's mining. One
+        # keystroke on the header - the fleet flips from DPS to cargo.
+        self.mode_btn = QPushButton("⚔ Combat")   # shown: current OTHER mode
+        self.mode_btn.setToolTip(
+            "Switch between the mining view (holds, rates, compression) and "
+            "the combat view (fleet DPS, targets, incoming). The underlying "
+            "engine is unchanged - both read the same gamelog.")
+        self.mode_btn.clicked.connect(self.toggle_mode)
+        self.mode_btn.setFixedHeight(24)
+        hdr.addWidget(self.mode_btn)
         hdr.addWidget(b_ledger)
         hdr.addWidget(b_reset)
         hdr.addWidget(b_cfg)
@@ -3098,6 +3162,8 @@ class MainWindow(QMainWindow):
 
         self.setCentralWidget(central)
         self.rows: dict[str, tuple[QWidget, CharRow]] = {}
+        self.view_mode = "mining"     # "mining" | "combat"
+
         # refresh throttling / repaint caches: the poll tick runs every
         # poll_seconds for alerting, but the (much heavier) visual refresh is
         # rate-limited and only repaints tray/rows when values actually change
@@ -3484,6 +3550,10 @@ class MainWindow(QMainWindow):
                 "cap": f"{state.capacity:.0f}",
                 "pilot": name[:40],
                 "eta": "" if eta is None else f"{eta / 60.0:.0f}",
+                # Mining speed: the second question after "how full", and the
+                # one that explains the ETA. m3/min, measured over the recent
+                # window, not since the session started.
+                "rate": f"{state.mining_rate_m3_min():.0f}",
             }
         ok, error = mqtt_bridge.publish_hold(self.mqtt_cfg, values)
         if not ok:
@@ -3501,6 +3571,7 @@ class MainWindow(QMainWindow):
             "cap": (f"{float(self.settings.data.get('sink_capacity_m3') or ORCA_SINK_M3):.0f}"),
             "pilot": sink_name[:40],
             "eta": "",
+            "rate": "",
         }
         for name, state in self.engine.chars.items():
             if not name or name not in self.engine.chars:
@@ -3512,6 +3583,7 @@ class MainWindow(QMainWindow):
                 "cap": f"{state.capacity:.0f}",
                 "pilot": name[:40],
                 "eta": "" if eta is None else f"{eta / 60.0:.0f}",
+                "rate": f"{state.mining_rate_m3_min():.0f}",
             }
         if per:
             mqtt_bridge.publish_pilots(self.mqtt_cfg, per)
@@ -3587,6 +3659,20 @@ class MainWindow(QMainWindow):
             self.refresh()
 
     HAULER_SHIPS = {"Orca", "Porpoise", "Rorqual", "Bowhead"}
+
+    def toggle_mode(self):
+        """Combat <-> mining: the same rows, re-labelled and re-fed. The
+        engine keeps running in the background either way."""
+        self.view_mode = "combat" if self.view_mode == "mining" else "mining"
+        self.mode_btn.setText("⛏ Mining" if self.view_mode == "combat"
+                              else "⚔ Combat")
+        # force the rows to rebuild with the other mode's widgets
+        for name in list(self.rows):
+            frame, _ = self.rows.pop(name)
+            frame.setParent(None)
+            frame.deleteLater()
+        self._applied_order = None
+        self.refresh()
 
     def ship_char(self, name: str):
         """Bind a ship profile: its ore hold size becomes the capacity, and
@@ -4183,6 +4269,8 @@ class MainWindow(QMainWindow):
                 arm = "standby"
             ship_tag = f" · {c.ship}" if getattr(c, "ship", "") else ""
             row.lbl.setText(self.disp(c.name) + ship_tag)
+            if self.view_mode == "combat":
+                row.chip.setText(f"{self._fleet_dps(c):,.0f}/s")
             row.update_state(c.est_m3, c.capacity, c.eta_full_s(), arm,
                              self._crit_for(c.name),
                              self._crystal_down.get(c.name))
@@ -4196,6 +4284,12 @@ class MainWindow(QMainWindow):
                 # latched DOWN: keep the chip orange until bursts return
                 bstate = "expired"
             row.update_boost(bstate, brecips)
+            row.set_mode(self.view_mode)
+            if self.view_mode == "combat":
+                self._feed_combat_row(row, c)
+                # update_state (mining feed) re-enables the mining widgets;
+                # enforce combat visibility AFTER all feeds have run.
+                row.mine_visible(False)
             self._rock_alert(c)
         self._update_sink_row()
         if reorder:
@@ -4236,6 +4330,36 @@ class MainWindow(QMainWindow):
                f" · raw→comp by compression")
         self.sink_row.lbl.setText(f"{sink_label(self.settings)} · {sub}")
         self.sink_frame.setVisible(raw + comp > 0 or pct > 0)
+
+    def _fleet_dps(self, c):
+        """A pilot's outgoing dps over 60 s - the combat chip's body."""
+        return c.combat_dps("out", 60)
+
+    def _feed_combat_row(self, row, c):
+        """Combat-view feed for one pilot's row.
+
+        Same contract as the mining rows: read the ring, scale the bars.
+        Bars scale against the FLEET's loudest output this tick so the
+        loudest pilot's bar is full, not a fixed scale - relative bars are
+        what makes 'who is slacking' legible.
+        """
+        dps_out = c.combat_dps("out", 60)
+        dps_in = c.combat_dps("in", 60)
+        now = time.time()
+        # fleet max, this tick: the bar's 100 %
+        maxes = [cc.combat_dps("out", 60) for cc in self.engine.chars.values()]
+        top = max(maxes) or 1.0
+        # out bar scaled vs the fleet's loudest; the incoming bar vs a fixed
+        # 500 dps ceiling (an incoming spike over that is a real emergency)
+        row.cb_bar.setValue(int(min(1.0, dps_out / top) * 1000))
+        row.cb_in_bar.setValue(int(min(1.0, dps_in / 500.0) * 1000))
+        who, amt = c.combat_top("out", 60)
+        who_in, amt_in = c.combat_top("in", 60)
+        t_out = f"{who} ({amt:,})" if who else "—"
+        t_in = f"{who_in}" if who_in else "—"
+        row.cb_label.setText(
+            f"→ {dps_out:,.0f} dps to {t_out} · ← {dps_in:,.0f} dps from {t_in}")
+        row.cb_label.setVisible(True)
 
     def _update_combat_strip(self):
         """The header strip: what the fleet is shooting and being shot by.
@@ -4281,7 +4405,7 @@ class MainWindow(QMainWindow):
         self.combat_strip.setVisible(True)
 
         # who fills up first at current mining rates?
-        etas = [(c.eta_full_s(), c) for c in chars]
+        etas = [(c.eta_full_s(), c) for c in self.engine.chars.values()]
         etas = [(e, c) for e, c in etas if e is not None and e > 0]
         first_full = min(etas, key=lambda t: t[0]) if etas else None
 
@@ -4299,7 +4423,7 @@ class MainWindow(QMainWindow):
         if s["unmatched_mining"]:
             parts.append(f"⚠ {s['unmatched_mining']} unrecognized mining "
                          f"lines - see debug.log")
-        if not chars:
+        if not self.engine.chars:
             parts.append("No mining activity seen yet - characters appear "
                          "automatically once their gamelogs show mining.")
         self.status.setText("\n".join(parts))
