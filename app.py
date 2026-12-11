@@ -3409,8 +3409,11 @@ class MainWindow(QMainWindow):
         sink_cap = float(self.settings.data.get("sink_capacity_m3")
                          or ORCA_SINK_M3)
         sink_name = sink_label(self.settings)
+        pilot_name = str(self.settings.data.get("sink_pilot") or "")
+        sink_char = self.engine.chars.get(pilot_name)
+        own_m3 = max(0.0, sink_char.est_m3) if sink_char else 0.0
         sink_total = (self.engine.transfer_sink_m3 +
-                      self.engine.sink_compressed_m3)
+                      self.engine.sink_compressed_m3 + own_m3)
         sink_pct = (sink_total / sink_cap * 100.0
                     if sink_cap > 0 else 0.0)
         # The Orca can be the real blocker before any single miner is: if
@@ -4113,11 +4116,24 @@ class MainWindow(QMainWindow):
                     or ORCA_SINK_M3)
         raw = self.engine.transfer_sink_m3
         comp = self.engine.sink_compressed_m3
+        # The Orca also MINES (drones/lasers): its own mined ore fills the
+        # same physical hold as the transferred stacks. Three volumes, one
+        # hold: own-mined (the pilot's CharacterState) + transferred raw +
+        # in-place compressed.
+        own_m3 = 0.0
+        sink_char = self.engine.chars.get(str(self.settings.data.get(
+            "sink_pilot") or ""))
+        if sink_char:
+            own_m3 = max(0.0, sink_char.est_m3)
+        physical = raw + comp + own_m3
+        pct = (physical / cap * 100.0) if cap > 0 else 0.0
+        # gauge reads the physical hold: all three stacks share the space
+        self.sink_row.update_state(physical, cap, None)
+        # update_state writes the generic "~N/cap m³"; the stacked view is the
+        # interesting one for the hauler, so it wins as the displayed text.
         self.sink_row.amount.setText(
-            f"raw {raw:,.0f} + comp {comp:,.0f} / {cap:,.0f} m³")
-        pct = ((raw + comp) / cap * 100.0) if cap > 0 else 0.0
-        # gauge reads the physical hold: both stacks share the space
-        self.sink_row.update_state(raw + comp, cap, None)
+            f"raw {raw:,.0f} + comp {comp:,.0f} + own {own_m3:,.0f} "
+            f"/ {cap:,.0f} m³")
         sub = (f"{self.engine.transfer_sink_events} transfer"
                f"{'s' if self.engine.transfer_sink_events != 1 else ''}"
                f" · raw→comp by compression")
