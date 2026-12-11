@@ -341,6 +341,7 @@ class BoostEvent:
     ts: str
 
 
+@dataclass
 class SystemChangeEvent:
     character: str
     to_system: str
