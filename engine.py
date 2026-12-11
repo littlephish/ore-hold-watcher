@@ -786,6 +786,16 @@ class Engine:
         # when False, (combat) lines are skipped at the parser level -
         # no combat scanning happens at all
         self.combat_enabled = combat_enabled
+        # Fleet ore sink: a hold reset on a miner usually means "the pilot
+        # emptied the hold into the hauler" (an Orca, in this fleet). The
+        # gamelog has NO line for a player-to-player transfer (checked: only
+        # container-proximity and eject notices exist), so the Orca hold
+        # cannot observe itself - it is the residual of every miner reset.
+        # Not persisted in save_state (the anchor rule applies: a restart
+        # replays the logs, and the fills would be re-derived); a manual
+        # sink-reset button clears it at unload time.
+        self.transfer_sink_m3 = 0.0
+        self.transfer_sink_events = 0
         self.drone_enabled = False   # scan (notify) for mining-drone stops
         # daily mining ledger: per UTC day, per character, units by ore.
         # "marks" holds a per-character high-water log timestamp so replays
@@ -1096,19 +1106,30 @@ class Engine:
         logging.getLogger("orewatcher.engine").info(
             "RESET %s from:\n%s", name, "".join(traceback.format_stack()[-4:-1]))
         c = self.char(name)
+        emptied = max(0.0, c.est_m3)
         c.est_m3 = 0.0
         c.anchor_ts = now_ts()
         c.anchor_m3 = 0.0
         c.notified = False
         self.save_state()
+        return emptied
 
     def reset_all(self):
         ts = now_ts()
+        emptied = 0.0
         for c in self.chars.values():
+            emptied += max(0.0, c.est_m3)
             c.est_m3 = 0.0
             c.anchor_ts = ts
             c.anchor_m3 = 0.0
             c.notified = False
+        self.save_state()
+        return emptied
+
+    def sink_reset(self):
+        """The hauler unloaded: zero the fleet's transfer-accumulated total."""
+        self.transfer_sink_m3 = 0.0
+        self.transfer_sink_events = 0
         self.save_state()
 
     def recalculate(self):

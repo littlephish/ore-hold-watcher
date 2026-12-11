@@ -52,6 +52,10 @@ from scan import parse_scan
 from sde import update_catalog
 
 APP_NAME = "Ore Hold Watcher"
+# The hauler pseudo-row: not a gamelog character, the residual of the fleet's
+# miner resets. Name is display-only and never collides with a real pilot.
+ORCA_SINK_NAME = "❚ Orca ore hold (transfers)"
+ORCA_SINK_M3 = 187500.0   # Orca ore hold at Industrial Command Ships V
 ORG_DIR = "OreHoldWatcher"
 # Stable Windows identity for the taskbar button and toast notifications, so
 # both behave the same however the app is launched (see set_app_user_model_id).
@@ -2918,6 +2922,31 @@ class MainWindow(QMainWindow):
         self.combat_strip.setVisible(False)
         v.addWidget(self.combat_strip)
 
+        # Hauler (Orca) sink row: the fleet holds drain INTO this one, so it
+        # is the real bottleneck of a mining session - and the gamelog can
+        # never observe it (no transfer lines exist). Tracked as the residual
+        # of miner resets, cleared by its own button at unload time.
+        sink = QFrame()
+        sink.setObjectName("row")
+        slay = QVBoxLayout(sink)
+        slay.setContentsMargins(0, 0, 0, 0)
+        self.sink_row = CharRow(self, ORCA_SINK_NAME)
+        self.sink_row.dot.setVisible(False)   # no client behind this row
+        # the reset button here means "the hauler unloaded", not "reset me"
+        self.sink_row.btn_reset.setToolTip(
+            "The hauler unloaded in a station: zero the accumulated "
+            "transfers. The miners' own resets feed this row.")
+        self.sink_row.amount.setToolTip(
+            "Sum of every miner hold reset since the last hauler unload. "
+            "The gamelog has no transfer lines, so this is the residual "
+            "of the pilots' resets - the Orca cannot observe its own hold.")
+        slay.addWidget(self.sink_row)
+        self.sink_frame = sink
+        self.sink_row.update_state(0.0, float(
+            self.settings.data.get("sink_capacity_m3") or ORCA_SINK_M3), None)
+        self.sink_frame.setVisible(False)   # quiet until the first transfer
+        v.addWidget(sink)
+
         self.rows_box = QVBoxLayout()
         self.rows_box.setSpacing(6)
         wrap = QWidget()
@@ -3200,12 +3229,29 @@ class MainWindow(QMainWindow):
         """Acknowledge a reload: the app cannot see it, the pilot can."""
         self._crystal_down.pop(name, None)
 
+    def sink_unloaded(self):
+        """The hauler row's reset button: the Orca unloaded in a station."""
+        self.engine.sink_reset()
+        self.refresh()
+
     def reset_char(self, name: str):
+        if name == ORCA_SINK_NAME:
+            # The hauler row's reset means something different: the hauler
+            # itself unloaded, so its accumulated counter zeroes -- and it
+            # must NOT be re-routed into itself (a loop, and wrong).
+            self.sink_unloaded()
+            return
         warmup = getattr(self, "_started_at", None)
         if warmup is not None and (time.time() - warmup) < 8.0:
             log.warning("reset for %s ignored: startup grace window", name)
             return
-        self.engine.reset(name)
+        emptied = self.engine.reset(name)
+        if emptied > 0:
+            # A miner hold reset is a transfer to the hauler in this fleet,
+            # not a station unload: the volume does not vanish, it moves to
+            # the Orca's ore hold, which cannot see it happen in its own log.
+            self.engine.transfer_sink_m3 += emptied
+            self.engine.transfer_sink_events += 1
         self.refresh()
 
     def start_mqtt_bridge(self):
@@ -3259,17 +3305,35 @@ class MainWindow(QMainWindow):
         for name, state in self.engine.chars.items():
             if best is None or state.pct > best[1].pct:
                 best = (name, state)
-        if best is None:
-            return
-        name, state = best
-        eta = state.eta_full_s()
-        values = {
-            "pct": f"{state.pct:.0f}",
-            "m3": f"{state.est_m3:.0f}",
-            "cap": f"{state.capacity:.0f}",
-            "pilot": name[:40],
-            "eta": "" if eta is None else f"{eta / 60.0:.0f}",
-        }
+        sink_cap = float(self.settings.data.get("sink_capacity_m3")
+                         or ORCA_SINK_M3)
+        sink_pct = (self.engine.transfer_sink_m3 / sink_cap * 100.0
+                    if sink_cap > 0 else 0.0)
+        # The Orca can be the real blocker before any single miner is: if
+        # its residual total outranks every miner, the aggregate gauge shows
+        # the sink, because that is the hold that will stop the fleet first.
+        if best is None or sink_pct > best[1].pct:
+            best = (ORCA_SINK_NAME,
+                    type("S", (), {"pct": sink_pct})())
+            values = {
+                "pct": f"{sink_pct:.0f}",
+                "m3": f"{self.engine.transfer_sink_m3:.0f}",
+                "cap": f"{sink_cap:.0f}",
+                "pilot": ORCA_SINK_NAME[:40],
+                "eta": "",
+            }
+        else:
+            if best is None:
+                return
+            name, state = best
+            eta = state.eta_full_s()
+            values = {
+                "pct": f"{state.pct:.0f}",
+                "m3": f"{state.est_m3:.0f}",
+                "cap": f"{state.capacity:.0f}",
+                "pilot": name[:40],
+                "eta": "" if eta is None else f"{eta / 60.0:.0f}",
+            }
         ok, error = mqtt_bridge.publish_hold(self.mqtt_cfg, values)
         if not ok:
             log.warning("mqtt publish failed: %s", error)
@@ -3277,6 +3341,19 @@ class MainWindow(QMainWindow):
         # One page per miner: each pilot gets its own numbers, because the
         # aggregate answers "which hold blocks first", not "how is mine doing".
         per = {}
+        # The hauler's accumulated transfers ride along as a pseudo-pilot:
+        # the desk panel that shows every miner's fill should also show the
+        # hold that actually blocks the fleet first.
+        sink_pct = (self.engine.transfer_sink_m3 /
+                    float(self.settings.data.get("sink_capacity_m3")
+                          or ORCA_SINK_M3) * 100.0)
+        per[ORCA_SINK_NAME] = {
+            "pct": f"{sink_pct:.0f}",
+            "m3": f"{self.engine.transfer_sink_m3:.0f}",
+            "cap": (f"{float(self.settings.data.get('sink_capacity_m3') or ORCA_SINK_M3):.0f}"),
+            "pilot": ORCA_SINK_NAME[:40],
+            "eta": "",
+        }
         for name, state in self.engine.chars.items():
             if not name or name not in self.engine.chars:
                 continue
@@ -3300,11 +3377,16 @@ class MainWindow(QMainWindow):
         """A reset came from the screen. Runs on the listener thread."""
         target = (payload or "").strip()
         if target.lower() in ("all", "*"):
-            self.engine.reset_all()
+            emptied = self.engine.reset_all()
         elif target:
-            self.engine.reset(target)
+            emptied = self.engine.reset(target)
         else:
             return
+        if emptied and emptied > 0:
+            # Same fleet rule as the desktop button: an emptied miner hold
+            # went somewhere, and in this fleet "somewhere" is the hauler.
+            self.engine.transfer_sink_m3 += emptied
+            self.engine.transfer_sink_events += 1
         log.info("mqtt: hold reset for %s", target or "?")
         self._mqtt_publish()
 
@@ -3882,9 +3964,29 @@ class MainWindow(QMainWindow):
             row.update_combat(c.combat_dps, c.combat_top,
                               c.combat_under_fire)
             self._rock_alert(c)
+        self._update_sink_row()
         if reorder:
             self._applied_order = wanted
         self._update_combat_strip()
+
+    def _update_sink_row(self):
+        """The hauler row mirrors the engine's transfer total.
+
+        Capacity comes from settings (fleet ships differ); pct reuses the
+        hold gauge so the red-line meaning (this hold blocks the fleet)
+        carries over unchanged.
+        """
+        cap = float(self.settings.data.get("sink_capacity_m3")
+                    or ORCA_SINK_M3)
+        m3 = self.engine.transfer_sink_m3
+        self.sink_row.amount.setText(f"{m3:,.0f} / {cap:,.0f} m\u00b3")
+        pct = (m3 / cap * 100.0) if cap > 0 else 0.0
+        self.sink_row.update_state(m3, cap, None)
+        sub = (f"{self.engine.transfer_sink_events} transfer"
+               f"{'s' if self.engine.transfer_sink_events != 1 else ''}"
+               f" since last unload")
+        self.sink_row.lbl.setText(f"{ORCA_SINK_NAME} \u00b7 {sub}")
+        self.sink_frame.setVisible(m3 > 0 or pct > 0)
 
     def _update_combat_strip(self):
         """The header strip: what the fleet is shooting and being shot by.
