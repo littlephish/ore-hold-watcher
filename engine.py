@@ -94,6 +94,16 @@ RESIDUE_PAIR_S = 2.0
 # Note the channel is "None", not a mining channel, so this is matched before
 # the MINING_CHANNELS filter. A gate jump always changes system, and asteroids
 # are grid-local, so it always invalidates a tracked rock.
+# "(notify) Your Mining Foreman Burst II has applied bonuses to 2 fleet
+#  members." - the Orca's boost cycle, one line per module per ~60 s.
+BOOST_RE = re.compile(
+    r"Your\s+(?P<module>[^<]+?Burst\s+(?:II|I))\b.*?"
+    r"applied bonuses to\s+(?P<recips>\d+)\s+fleet members?",
+    re.IGNORECASE,
+)
+# charges ran out: the boost went DARK until reloaded (~36 s)
+BOOST_OUT_RE = re.compile(r"(?P<module>[^<]+?Burst\s+(?:II|I))\s+has run out of charges", re.IGNORECASE)
+
 SYSTEM_CHANGE_RE = re.compile(
     r"Jumping from\s+(?P<from_sys>.+?)\s+to\s+(?P<to_sys>.+?)\s*$",
     re.IGNORECASE,
@@ -125,6 +135,8 @@ def ts_to_epoch(ts: str) -> float:
 
 RATE_WINDOW_S = 600   # mining rate = volume over the last 10 minutes
 COMBAT_WINDOW_S = 60  # combat ring: dps gauges over the last minute
+BOOST_RING_S = 120    # boost ring: bursts re-apply every ~60 s; after 2x
+                      # that with nothing, the boost is presumed down
 RATE_IDLE_S = 300     # no cycle for 5 min -> treat as not mining (no ETA)
 
 # Ticks arrive in BURSTS, not one at a time: several lasers on one ship land
@@ -316,6 +328,19 @@ class ResidueEvent:
 
 
 @dataclass
+class BoostEvent:
+    """A fleet boost burst fired (Mining Foreman / Shield Command / ...).
+
+    Signals 'the Orca IS boosting right now' - the desk gauge only needs the
+    last-seen time, not a ledger entry: bursts re-apply every ~60 s while the
+    module cycles, and two members receiving it is the healthy state.
+    """
+    character: str
+    module: str        # e.g. "Mining Foreman Burst II"
+    recipients: int    # fleet members reached (1 = alone, 2 = healthy pair)
+    ts: str
+
+
 class SystemChangeEvent:
     character: str
     to_system: str
@@ -512,6 +537,28 @@ class CharacterState:
     # Unknown keys from newer state files survive a read-modify-write cycle:
     # an older process must not erase fields it doesn't know about.
     extra_state: dict = field(default_factory=dict)
+    # Boost ring: (epoch, recipients) for recent fleet-boost bursts this
+    # pilot fired. Not persisted; the replay refills it like combat_events.
+    boost_events: deque = field(default_factory=deque)
+
+    def note_boost(self, epoch: float, recipients: int):
+        if not epoch:
+            return
+        if time.time() - epoch > BOOST_RING_S:
+            return
+        self.boost_events.append((epoch, recipients))
+        while (self.boost_events and
+               time.time() - self.boost_events[0][0] > BOOST_RING_S):
+            self.boost_events.popleft()
+
+    def boost_state(self) -> tuple[str, int]:
+        """(state, recipients): 'boosting' / 'expired' / '-' plus the last
+        known recipients. 'boosting' while a burst fired within the ring."""
+        if not self.boost_events:
+            return "-", 0
+        ep, recips = self.boost_events[-1]
+        return ("boosting", recips) if time.time() - ep <= BOOST_RING_S \
+            else ("expired", recips)
     # rolling (epoch, ore, units) for EVERY ore this pilot ticked - mined AND
     # residue. Rate history is a property of the ship, not of the rock, so it
     # is kept per ore and independent of any scan anchor: that is what lets a
@@ -1452,6 +1499,11 @@ class Engine:
                     c.est_m3 = c.capacity
                     c.last_event = now
                     dirty = True
+                elif isinstance(ev, BoostEvent):
+                    ep = ts_to_epoch(ev.ts)
+                    c = self.char(ev.character)
+                    c.note_boost(ep, ev.recipients)
+                    dirty = True   # the boost chip lives on the visual row
                 elif isinstance(ev, CompressionEvent):
                     self.stats["compress_events"] += 1
                     log.info("compress: %s %d %s -> delta %.1f m3%s",
@@ -1555,6 +1607,17 @@ class Engine:
                     character=character, ts=m.group("ts"),
                     module=xm.group("module").strip(),
                     crystal=xm.group("crystal").strip())
+        bm = BOOST_RE.search(msg)
+        if bm:
+            return BoostEvent(character=character,
+                              module=bm.group("module").strip(),
+                              recipients=int(bm.group("recips")),
+                              ts=m.group("ts"))
+        if BOOST_OUT_RE.search(msg):
+            return BoostEvent(character=character,
+                              module=BOOST_OUT_RE.search(msg).group("module").strip(),
+                              recipients=0,
+                              ts=m.group("ts"))
         if channel == "notify" and self.drone_enabled:
             dm = DRONE_STOP_RE.search(msg)
             if dm:

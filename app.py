@@ -1241,6 +1241,12 @@ class CharRow(QWidget):
         self.crit.setToolTip("Today: critical mining successes / laser "
                              "cycles, drone ticks excluded")
         self.crit.setVisible(False)
+        # Fleet boost chip: the Orca's command bursts reaching the fleet.
+        # Green while bursts cycle, orange when the charges ran out - the
+        # pilot should re-run the burst.
+        self.boost = QLabel("")
+        self.boost.setObjectName("boostChip")
+        self.boost.setVisible(False)
         # Residue: ore that left the asteroid and never reached the hold. Same
         # source as the crit rate, so the row answers "what am I actually
         # getting paid for" in two numbers instead of one.
@@ -1313,6 +1319,7 @@ class CharRow(QWidget):
         top.addWidget(self.arm)
         top.addWidget(self.crit)
         top.addWidget(self.waste)
+        top.addWidget(self.boost)
         top.addWidget(self.crystal)
         top.addStretch(1)
         top.addWidget(self.bump)
@@ -1405,6 +1412,30 @@ class CharRow(QWidget):
             "Arrow directions: ← incoming, → outgoing. Live only "
             "while the fight is on the screen's side.")
         self.combat.setVisible(True)
+
+    def update_boost(self, state: str, recipients: int):
+        """Fleet boost chip: green 'boosting N', orange 'charges out'."""
+        if state == "boosting":
+            self.boost.setText(f"⚡ {recipients}")
+            self.boost.setStyleSheet(
+                "background: #1e3a2a; color: #23a55a; border-radius: 4px; "
+                "padding: 1px 6px; font-size: 11px; font-weight: 700;")
+            self.boost.setToolTip(
+                f"Fleet boost live: this burst reached {recipients} "
+                "fleet member(s) (incl. the booster). Green = the Orca's "
+                "command bursts are cycling normally.")
+            self.boost.setVisible(True)
+        elif state == "expired":
+            self.boost.setText("⚡ out")
+            self.boost.setStyleSheet(
+                "background: #3d3220; color: #f0b232; border-radius: 4px; "
+                "padding: 1px 6px; font-size: 11px; font-weight: 700;")
+            self.boost.setToolTip(
+                "Fleet boost DOWN: the command burst ran out of charges "
+                "and has not re-applied. Reload/re-run the burst.")
+            self.boost.setVisible(True)
+        else:
+            self.boost.setVisible(False)
 
     ROCK_WARN_S = 60.0    # soft alert threshold (spec D6)
     ROCK_CRIT_S = 20.0
@@ -4104,6 +4135,8 @@ class MainWindow(QMainWindow):
                             c.mining_ore())
             row.update_combat(c.combat_dps, c.combat_top,
                               c.combat_under_fire)
+            bstate, brecips = c.boost_state()
+            row.update_boost(bstate, brecips)
             self._rock_alert(c)
         self._update_sink_row()
         if reorder:
