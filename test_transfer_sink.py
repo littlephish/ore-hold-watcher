@@ -128,6 +128,42 @@ def test_sink_pilot_reset_is_not_a_transfer():
     print("ok   hauler's own reset does not feed the sink")
 
 
+def test_two_stack_conversion():
+    """The Orca holds raw AND compressed ore; a hauler compression converts
+    raw -> comp in place (the raw stack was transferred in, compressed units
+    replace it at 0.1 m3/u for Zeolites)."""
+    tmp = Path(tempfile.mkdtemp())
+    eng = _engine(tmp)
+    eng.transfer_sink_m3 = 100000.0
+    eng.hauler_compressed(5000, "Zeolites")   # 50k m3 raw consumed
+    assert abs(eng.transfer_sink_m3 - 50000.0) < 200
+    assert abs(eng.sink_compressed_m3 - 500.0) < 5
+    print("ok   raw 100k -> 50k; comp 0 -> 500 m3")
+
+
+def test_conversion_beyond_raw():
+    """Compression can exceed the transferred-in residual (the hauler mined
+    his own stack too): raw floors at 0, compressed still accrues."""
+    tmp = Path(tempfile.mkdtemp())
+    eng = _engine(tmp)
+    eng.transfer_sink_m3 = 1000.0
+    eng.hauler_compressed(500, "Zeolites")
+    assert eng.transfer_sink_m3 == 0.0
+    assert abs(eng.sink_compressed_m3 - 50.0) < 1
+    print("ok   raw floors at 0; own ore compresses too")
+
+
+def test_unload_wipes_both():
+    """A hauler unload leaves with BOTH stacks."""
+    tmp = Path(tempfile.mkdtemp())
+    eng = _engine(tmp)
+    eng.transfer_sink_m3 = 80000.0
+    eng.sink_compressed_m3 = 4000.0
+    eng.sink_reset()
+    assert eng.transfer_sink_m3 == 0.0 and eng.sink_compressed_m3 == 0.0
+    print("ok   unload clears both stacks")
+
+
 def main():
     test_reset_returns_emptied_volume()
     test_reset_all_returns_sum()
@@ -135,6 +171,9 @@ def main():
     test_sink_is_not_persisted()
     test_miner_hold_survives_restart()
     test_sink_pilot_reset_is_not_a_transfer()
+    test_two_stack_conversion()
+    test_conversion_beyond_raw()
+    test_unload_wipes_both()
     print("ALL TESTS PASSED")
 
 

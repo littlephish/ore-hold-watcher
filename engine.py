@@ -805,6 +805,14 @@ class Engine:
         # sink-reset button clears it at unload time.
         self.transfer_sink_m3 = 0.0
         self.transfer_sink_events = 0
+        # The Orca carries TWO stacks: the raw ore transferred in (above),
+        # and the compressed ore produced by compressing in place. A hauler
+        # compression converts raw volume into compressed volume: the raw
+        # residual shrinks by the stack consumed and the compressed stack
+        # grows by its (tiny) replacement volume. Attribution is best-effort
+        # - the log never says WHICH raw stack was compressed, so raw is
+        # consumed first and the hold's own mining covers the rest.
+        self.sink_compressed_m3 = 0.0
         self.drone_enabled = False   # scan (notify) for mining-drone stops
         # daily mining ledger: per UTC day, per character, units by ore.
         # "marks" holds a per-character high-water log timestamp so replays
@@ -1152,10 +1160,24 @@ class Engine:
         return emptied
 
     def sink_reset(self):
-        """The hauler unloaded: zero the fleet's transfer-accumulated total."""
+        """The hauler unloaded: raw and compressed stacks both left."""
         self.transfer_sink_m3 = 0.0
         self.transfer_sink_events = 0
+        self.sink_compressed_m3 = 0.0
         self.save_state()
+
+    def hauler_compressed(self, qty: int, ore: str) -> None:
+        """A hauler in-hold compression: raw -> compressed, in place."""
+        raw_vol = self.table.unit_volume(ore) or 0.0
+        raw_consumed = qty * raw_vol
+        # consume the transfer residual first; a pilot compressing his own
+        # mined ore (still in his est_m3) needs no conversion here
+        converted = min(raw_consumed, max(0.0, self.transfer_sink_m3))
+        self.transfer_sink_m3 -= converted
+        comp_vol = (self.table.unit_volume("Compressed " + ore))
+        if comp_vol is None:
+            comp_vol = raw_vol / 100.0
+        self.sink_compressed_m3 += qty * comp_vol
 
     def recalculate(self):
         """Rebuild every estimate from the logs alone: drop all anchors and
@@ -1415,6 +1437,11 @@ class Engine:
                              ev.keeps_compressed_in_hold else "")
                     c = self.char(ev.character)
                     c.est_m3 = max(0.0, c.est_m3 + ev.delta_m3)
+                    if ev.keeps_compressed_in_hold:
+                        # Hauler's stack conversion: the transferred-in raw
+                        # residual loses the consumed part; the compressed
+                        # stack takes its replacement volume in the sink.
+                        self.hauler_compressed(ev.qty, ev.ore)
                     if c.est_m3 < c.capacity:
                         c.notified = False  # re-arm alert after compressing
                     c.last_event = now

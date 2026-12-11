@@ -3408,7 +3408,9 @@ class MainWindow(QMainWindow):
         sink_cap = float(self.settings.data.get("sink_capacity_m3")
                          or ORCA_SINK_M3)
         sink_name = sink_label(self.settings)
-        sink_pct = (self.engine.transfer_sink_m3 / sink_cap * 100.0
+        sink_total = (self.engine.transfer_sink_m3 +
+                      self.engine.sink_compressed_m3)
+        sink_pct = (sink_total / sink_cap * 100.0
                     if sink_cap > 0 else 0.0)
         # The Orca can be the real blocker before any single miner is: if
         # its residual total outranks every miner, the aggregate gauge shows
@@ -3418,7 +3420,7 @@ class MainWindow(QMainWindow):
                     type("S", (), {"pct": sink_pct})())
             values = {
                 "pct": f"{sink_pct:.0f}",
-                "m3": f"{self.engine.transfer_sink_m3:.0f}",
+                "m3": f"{sink_total:.0f}",
                 "cap": f"{sink_cap:.0f}",
                 "pilot": sink_name[:40],
                 "eta": "",
@@ -3447,7 +3449,7 @@ class MainWindow(QMainWindow):
         # hold that actually blocks the fleet first.
         per[sink_name] = {
             "pct": f"{sink_pct:.0f}",
-            "m3": f"{self.engine.transfer_sink_m3:.0f}",
+            "m3": f"{sink_total:.0f}",
             "cap": (f"{float(self.settings.data.get('sink_capacity_m3') or ORCA_SINK_M3):.0f}"),
             "pilot": sink_name[:40],
             "eta": "",
@@ -4080,15 +4082,18 @@ class MainWindow(QMainWindow):
         """
         cap = float(self.settings.data.get("sink_capacity_m3")
                     or ORCA_SINK_M3)
-        m3 = self.engine.transfer_sink_m3
-        self.sink_row.amount.setText(f"{m3:,.0f} / {cap:,.0f} m\u00b3")
-        pct = (m3 / cap * 100.0) if cap > 0 else 0.0
-        self.sink_row.update_state(m3, cap, None)
+        raw = self.engine.transfer_sink_m3
+        comp = self.engine.sink_compressed_m3
+        self.sink_row.amount.setText(
+            f"raw {raw:,.0f} + comp {comp:,.0f} / {cap:,.0f} m³")
+        pct = ((raw + comp) / cap * 100.0) if cap > 0 else 0.0
+        # gauge reads the physical hold: both stacks share the space
+        self.sink_row.update_state(raw + comp, cap, None)
         sub = (f"{self.engine.transfer_sink_events} transfer"
                f"{'s' if self.engine.transfer_sink_events != 1 else ''}"
-               f" since last unload")
+               f" · raw→comp by compression")
         self.sink_row.lbl.setText(f"{sink_label(self.settings)} · {sub}")
-        self.sink_frame.setVisible(m3 > 0 or pct > 0)
+        self.sink_frame.setVisible(raw + comp > 0 or pct > 0)
 
     def _update_combat_strip(self):
         """The header strip: what the fleet is shooting and being shot by.
