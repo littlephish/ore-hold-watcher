@@ -135,6 +135,8 @@ def ts_to_epoch(ts: str) -> float:
 
 RATE_WINDOW_S = 600   # mining rate = volume over the last 10 minutes
 COMBAT_WINDOW_S = 60  # combat ring: dps gauges over the last minute
+EWAR_WINDOW_S = 45    # an ewar cycle repeats ~every 10-20 s; a quiet 45 s
+                      # window means the module stopped cycling on us
 BOOST_RING_S = 120    # boost ring: bursts re-apply every ~60 s; after 2x
                       # that with nothing, the boost is presumed down
 RATE_IDLE_S = 300     # no cycle for 5 min -> treat as not mining (no ETA)
@@ -579,6 +581,10 @@ class CharacterState:
     # the same reason rate/ore_ticks are not -- the replay refills it, and a
     # persisted total would double on every restart (the anchor rule again).
     combat_events: deque = field(default_factory=deque)
+    # Electronic warfare ring: (epoch, kind, attacker) per ewar line the
+    # client writes. Never persisted, same replay logic as combat_events:
+    # the panel wants "what is on me right now", not a lifetime total.
+    ewar_events: deque = field(default_factory=deque)
 
     def note_tick(self, epoch: float, ore: str, units: int):
         """Record one mining/residue tick for the rolling rate window."""
@@ -636,6 +642,33 @@ class CharacterState:
         if not self.combat_events:
             return False
         return time.time() - self.combat_events[-1][0] <= seconds
+
+    def note_ewar(self, epoch: float, kind: str, who: str):
+        """One electronic-warfare line. Wall-clock window like the damage
+        ring: a replay line older than EWAR_WINDOW_S is dropped so a
+        restart never shows a jam that is long over."""
+        if not epoch:
+            return
+        if time.time() - epoch > EWAR_WINDOW_S:
+            return
+        self.ewar_events.append((epoch, kind, who))
+        now = time.time()
+        while (self.ewar_events and
+               now - self.ewar_events[0][0] > EWAR_WINDOW_S):
+            self.ewar_events.popleft()
+
+    def ewar_active(self) -> list[tuple[str, str]]:
+        """[(kind, latest attacker)] still inside the window, most recent
+        first, one entry per kind (the newest attacker of that kind)."""
+        now = time.time()
+        acc: dict[str, tuple[float, str]] = {}
+        for ep, kind, who in self.ewar_events:
+            if now - ep > EWAR_WINDOW_S:
+                continue
+            if kind not in acc or ep > acc[kind][0]:
+                acc[kind] = (ep, who)
+        return sorted(((k, w) for k, (_ep, w) in acc.items()),
+                      key=lambda kv: -acc[kv[0]][0])
 
     def ore_tick_times(self, ore: str) -> list[tuple[float, int]]:
         """[(epoch, units)] for one ore, oldest first."""
@@ -1742,5 +1775,8 @@ class Engine:
         is_player = bool(PLAYER_ATTACKER_RE.search(who))
         if is_player:
             log.info("combat: %s <- %s (%s)", character, who, kind)
+        if kind != "damage":
+            ep = ts_to_epoch(m.group("ts")) if m else 0.0
+            self.char(character).note_ewar(ep, kind, who)
         return CombatEvent(character=character, attacker=who, kind=kind,
                            is_player=is_player, ts=m.group("ts"))
