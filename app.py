@@ -3107,6 +3107,7 @@ class MainWindow(QMainWindow):
         self.mqtt_cfg = None
         self.mqtt_reset = None
         self._mqtt_roster = ()
+        self._mqtt_rates = {}
         self._started_at = time.time()
         self._mqtt_timer = QTimer(self)
         self._mqtt_timer.timeout.connect(self._mqtt_publish)
@@ -3644,13 +3645,40 @@ class MainWindow(QMainWindow):
             if not name or name not in self.engine.chars:
                 continue
             eta = state.eta_full_s()
+            # The numbers the desk row shows, so the screen shows the same:
+            # crit and waste from the laser analysis, a destroyed-crystal
+            # count, and how much of the tracked rock is left. A crystal or a
+            # rock that breaks is exactly the moment a miner looks up.
+            crit = self._crit_for(name)
+            crystal = self._crystal_down.get(name) or {}
+            target = getattr(state, "target", None)
+            status = state.rock_status()
+            if target and status == "ready":
+                rock = (f"{100.0 * state.rock_remaining() / max(1, target.scan_units):.1f}")
+            else:
+                rock = ""
+            # A rock breaking, an empty belt, a dead crystal -- they all look
+            # the same from the log: the rate that was running collapses to
+            # nothing. No survey needed to catch that moment, so the screen
+            # watches the collapse instead of a rock count it was never given.
+            rate_now = state.mining_rate_m3_min()
+            prev = self._mqtt_rates.get(name, 0.0)
+            self._mqtt_rates[name] = rate_now
+            stalled = "1" if (prev >= 3.0 and rate_now <= 0.5
+                              and state.pct < 97) else ""
             per[name] = {
                 "pct": f"{state.pct:.0f}",
                 "m3": f"{state.est_m3:.0f}",
                 "cap": f"{state.capacity:.0f}",
                 "pilot": name[:40],
                 "eta": "" if eta is None else f"{eta / 60.0:.0f}",
-                "rate": f"{state.mining_rate_m3_min():.0f}",
+                "rate": f"{rate_now:.0f}",
+                "crit": f"{crit.get('rate', 0):.1f}",
+                "waste": f"{crit.get('waste', 0):.1f}",
+                "crystal": f"{crystal.get('n', 0)}",
+                "rock_broken": f"{getattr(state, 'rock_breaks', 0)}",
+                "rock": rock,
+                "stall": stalled,
             }
         if per:
             mqtt_bridge.publish_pilots(self.mqtt_cfg, per)
@@ -4160,9 +4188,12 @@ class MainWindow(QMainWindow):
                 # Remember it on the row: the log never says when the crystal
                 # is loaded again, so the count stays up until the pilot
                 # clicks it away (both lasers dying shows as 2).
+                c = self.engine.char(ev.character)
+                c.crystal_breaks = getattr(c, "crystal_breaks", 0) + 1
                 d = self._crystal_down.setdefault(
-                    ev.character, {"n": 0, "ts": "", "crystal": ""})
-                d["n"] += 1
+                    ev.character, {"n": c.crystal_breaks, "ts": ev.ts,
+                                   "crystal": ev.crystal})
+                d["n"] = c.crystal_breaks
                 d["ts"] = ev.ts
                 d["crystal"] = ev.crystal
                 if now_utc - self._crystal_alerted.get(ev.character, 0.0) >= 30:

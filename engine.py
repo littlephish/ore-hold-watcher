@@ -947,6 +947,11 @@ class Engine:
             data["characters"].pop(n, None)
         for name, d in data.get("characters", {}).items():
             anchor_m3 = float(d.get("anchor_m3", 0.0))
+            rock_breaks = int(d.get("rock_breaks", 0))
+            crystal_breaks = int(d.get("crystal_breaks", 0))
+            # appliqués après création, dans extra
+            d.pop("rock_breaks", None)
+            d.pop("crystal_breaks", None)
             self.chars[name] = CharacterState(
                 name=name,
                 est_m3=anchor_m3,  # replaying the logs adds post-anchor events
@@ -960,6 +965,8 @@ class Engine:
             KNOWN = {"capacity", "last_event", "notified", "anchor_ts",
                      "anchor_m3", "ship", "target"}
             extra = {k: v for k, v in d.items() if k not in KNOWN}
+            self.chars[name].rock_breaks = rock_breaks
+            self.chars[name].crystal_breaks = crystal_breaks
             if extra:
                 self.chars[name].extra_state = extra
             td = d.get("target")
@@ -980,8 +987,12 @@ class Engine:
         for c in self.chars.values():
             d = {"capacity": c.capacity, "last_event": c.last_event,
                  "notified": c.notified, "anchor_ts": c.anchor_ts,
-                 "anchor_m3": c.anchor_m3, "ship": getattr(c, "ship", "")}
+                 "anchor_m3": c.anchor_m3, "ship": getattr(c, "ship", ""),
+                 # evidence-based counters: the log line is the proof
+                 }
             d.update(getattr(c, "extra_state", {}))
+            d["rock_breaks"] = getattr(c, "rock_breaks", 0)
+            d["crystal_breaks"] = getattr(c, "crystal_breaks", 0)
             if c.target:
                 # Only the ANCHOR is persisted, exactly like anchor_ts /
                 # anchor_m3 for the hold. depleted_units is a running total of
@@ -1507,6 +1518,10 @@ class Engine:
                     c = self.char(ev.character)
                     c.est_m3 = c.capacity
                     c.last_event = now
+                    # The laser stopped on its own: the rock broke, the belt
+                    # emptied or a hold filled. A counter, not a guess -- the
+                    # log line is the evidence, one per incident.
+                    c.rock_breaks = getattr(c, "rock_breaks", 0) + 1
                     dirty = True
                 elif isinstance(ev, BoostEvent):
                     ep = ts_to_epoch(ev.ts)
