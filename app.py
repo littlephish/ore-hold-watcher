@@ -3679,6 +3679,11 @@ class MainWindow(QMainWindow):
                 "rock_broken": f"{getattr(state, 'rock_breaks', 0)}",
                 "rock": rock,
                 "stall": stalled,
+                # Combat, because the screen should follow the mode switch of
+                # the desk app: who is shooting, who is being shot, how hard.
+                "dps_out": f"{state.combat_dps('out', 60):.0f}",
+                "dps_in": f"{state.combat_dps('in', 60):.0f}",
+                "target": (state.combat_top("out", 60)[0] or "")[:40],
             }
         if per:
             mqtt_bridge.publish_pilots(self.mqtt_cfg, per)
