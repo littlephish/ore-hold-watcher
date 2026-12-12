@@ -300,6 +300,11 @@ DEFAULT_SETTINGS = {
     "discord_mention_id": "",       # user ID, @here, or <@&roleID> when custom
     "notify_ntfy": False,      # push to your phone via ntfy.sh
     "ntfy_topic": "",
+    "notify_ha": False,        # spoken announcement via Home Assistant TTS
+    "ha_url": "http://192.168.1.72:8123",
+    "ha_token": "",            # long-lived access token
+    "ha_tts_entity": "tts.google_translate_fr_fr",
+    "ha_speaker": "media_player.audio_kit_voix_audio_kit",
     "hide_idle_hours": 12,   # hide chars with no activity for this long (0 = never hide)
     "update_check": True,    # check GitHub releases for a newer exe
     "update_repo": "littlephish/ore-hold-watcher",  # GitHub owner/repo
@@ -1104,6 +1109,9 @@ class Notifier:
         if self.s["notify_ntfy"] and str(self.s["ntfy_topic"]).strip():
             threading.Thread(target=self._ntfy, args=(title, body),
                              daemon=True).start()
+        if self.s["notify_ha"] and str(self.s["ha_url"]).strip():
+            threading.Thread(target=self._ha_speak, args=(title, body),
+                             daemon=True).start()
 
     # -- methods -------------------------------------------------------------
     def _popup(self, title: str, body: str):
@@ -1198,6 +1206,39 @@ class Notifier:
         if mention:
             data["content"] = mention
         return data
+
+    def _ha_speak(self, title: str, body: str):
+        """Announce the alert aloud through Home Assistant TTS.
+
+        The title is what gets spoken (short, fleet-legible); the body only
+        feeds the message when it adds one line. HA 2026.12 moved tts.say to
+        tts.speak with the TTS source entity in entity_id and the speaker in
+        media_player_entity_id - the older form 400s.
+        """
+        base = str(self.s["ha_url"]).rstrip("/")
+        token = str(self.s["ha_token"]).strip()
+        if not token:
+            log.warning("ha_tts: no token configured")
+            return
+        say = title
+        first = (body or "").splitlines()[0] if body else ""
+        if first and len(first) < 120 and first.strip() != title:
+            say = f"{title}. {first}"
+        payload = json.dumps({
+            "entity_id": str(self.s["ha_tts_entity"]),
+            "media_player_entity_id": str(self.s["ha_speaker"]),
+            "message": say.replace("\\", " ").strip()[:300],
+        }).encode("utf-8")
+        req = urllib.request.Request(
+            f"{base}/api/services/tts/speak", data=payload,
+            headers={"Authorization": f"Bearer {token}",
+                     "Content-Type": "application/json",
+                     "User-Agent": APP_NAME})
+        try:
+            with urllib.request.urlopen(req, timeout=10) as r:
+                log.info("ha_tts spoken (%s)", r.status)
+        except Exception as e:
+            log.warning("ha_tts failed: %s", e)
 
     def _ntfy(self, title: str, body: str):
         topic = str(self.s["ntfy_topic"]).strip().lstrip("/")
@@ -2723,8 +2764,23 @@ class SettingsDialog(DarkDialog):
         self.mention_id = QLineEdit(str(settings["discord_mention_id"]))
         self.mention_id.setPlaceholderText(
             "user ID (Developer Mode > Copy User ID), @here, or <@&roleID>")
+        self.m_ha = QCheckBox("Home Assistant announcement (spoken on a speaker)")
+        self.m_ha.setChecked(bool(settings["notify_ha"]))
+        self.ha_url = QLineEdit(str(settings["ha_url"]))
+        self.ha_url.setPlaceholderText("http://homeassistant.local:8123")
+        self.ha_token = QLineEdit(str(settings["ha_token"]))
+        self.ha_token.setEchoMode(QLineEdit.Password)
+        self.ha_token.setPlaceholderText("long-lived access token (hidden)")
+        self.ha_tts = QLineEdit(str(settings["ha_tts_entity"]))
+        self.ha_speaker = QLineEdit(str(settings["ha_speaker"]))
         self.m_ntfy = QCheckBox("Phone push via ntfy.sh (free app, no account)")
         self.m_ntfy.setChecked(bool(settings["notify_ntfy"]))
+        self.m_ha.setChecked(bool(settings["notify_ha"]))
+        self.ha_url.setText(str(settings["ha_url"]))
+        self.ha_token.setText(str(settings["ha_token"]))
+        self.ha_tts.setText(str(settings["ha_tts_entity"]))
+        self.ha_speaker.setText(str(settings["ha_speaker"]))
+
         self.ntfy_topic = QLineEdit(str(settings["ntfy_topic"]))
         self.ntfy_topic.setPlaceholderText("your-secret-topic-name")
         self.test_btn = QPushButton("Send test alert")
@@ -2840,6 +2896,11 @@ class SettingsDialog(DarkDialog):
         af.addRow("Discord ping:", self.mention)
         af.addRow("Ping target:", self.mention_id)
         af.addRow(self.m_ntfy)
+        af.addRow(self.m_ha)
+        af.addRow("HA URL", self.ha_url)
+        af.addRow("HA token", self.ha_token)
+        af.addRow("HA TTS source", self.ha_tts)
+        af.addRow("HA speaker", self.ha_speaker)
         af.addRow("ntfy topic:", self.ntfy_topic)
         af.addRow(self.test_btn)
 
@@ -2955,6 +3016,12 @@ class SettingsDialog(DarkDialog):
         self.s["discord_mention"] = self.mention.currentData()
         self.s["discord_mention_id"] = self.mention_id.text().strip()
         self.s["notify_ntfy"] = self.m_ntfy.isChecked()
+        self.s["notify_ha"] = self.m_ha.isChecked()
+        self.s["ha_url"] = self.ha_url.text().strip()
+        self.s["ha_token"] = self.ha_token.text().strip()
+        self.s["ha_tts_entity"] = self.ha_tts.text().strip()
+        self.s["ha_speaker"] = self.ha_speaker.text().strip()
+
         self.s["ntfy_topic"] = self.ntfy_topic.text().strip()
         self.s["mqtt_host"] = self.mqtt_host.text().strip()
         self.s["mqtt_port"] = int(self.mqtt_port.value())
