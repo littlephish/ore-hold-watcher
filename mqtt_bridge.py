@@ -57,6 +57,29 @@ def _connect(cfg: dict, client_id: str, keepalive: int = 30) -> bytes:
     return _packet(0x10, body)
 
 
+# Publishing every value on every tick meant ~15 topics per pilot every two
+# seconds, most of them unchanged: 259 messages per 20 s on a three-pilot
+# fleet. Everything here is retained, so a silent topic still holds its last
+# value -- a panel that reboots reads it back. The cache below drops repeats,
+# with a slow heartbeat so a broker restart (retained store lost) heals on its
+# own instead of leaving the screen frozen on stale numbers.
+REPUBLISH_S = 300.0
+_last_published: dict[str, tuple[str, float]] = {}
+
+
+def _should_publish(topic: str, payload: str, now: float) -> bool:
+    prev = _last_published.get(topic)
+    if prev and prev[0] == payload and (now - prev[1]) < REPUBLISH_S:
+        return False
+    _last_published[topic] = (payload, now)
+    return True
+
+
+def _forget_all() -> None:
+    """A failed send invalidates the cache: the next tick republishes all."""
+    _last_published.clear()
+
+
 def _publish(topic: str, payload: str, retain: bool = True) -> bytes:
     body = _str(topic) + str(payload).encode()
     return _packet(0x31 if retain else 0x30, body)
@@ -94,14 +117,18 @@ def publish_pilots(cfg: dict, pilots: dict) -> tuple[bool, str]:
     root = prefix.rsplit("/", 1)[0] if "/" in prefix else "eve"
     try:
         sock = _open(cfg, cfg.get("client_id", "ore-hold-watcher") + "-pilots")
+        now = time.monotonic()
         for name, values in pilots.items():
             base = f"{root}/pilot/{slug(name)}"
             for key, value in values.items():
-                sock.sendall(_publish(f"{base}/{key}", value))
+                topic = f"{base}/{key}"
+                if _should_publish(topic, str(value), now):
+                    sock.sendall(_publish(topic, value))
         sock.sendall(b"\xe0\x00")
         sock.close()
         return True, ""
     except OSError as exc:
+        _forget_all()   # a dropped connection: republish everything next tick
         return False, str(exc)[:80]
 
 
@@ -135,12 +162,16 @@ def publish_hold(cfg: dict, values: dict) -> tuple[bool, str]:
     prefix = (cfg.get("prefix") or "eve/hold").rstrip("/")
     try:
         sock = _open(cfg, cfg.get("client_id") or "ore-hold-watcher")
+        now = time.monotonic()
         for key, value in values.items():
-            sock.sendall(_publish(f"{prefix}/{key}", value))
+            topic = f"{prefix}/{key}"
+            if _should_publish(topic, str(value), now):
+                sock.sendall(_publish(topic, value))
         sock.sendall(b"\xe0\x00")
         sock.close()
         return True, ""
     except OSError as exc:
+        _forget_all()
         return False, str(exc)[:80]
 
 
@@ -277,6 +308,7 @@ def publish_discovery(cfg: dict, pilots=()) -> tuple[bool, str]:
             topic = f"homeassistant/{kind}/{key}/config"
             sock.sendall(_publish(topic, json.dumps(payload)))
         sock.sendall(_publish("eve/hold/online", "online"))
+        _forget_all()   # fresh discovery: the states must follow it
         sock.sendall(b"\xe0\x00")
         sock.close()
         return True, ""
