@@ -3555,6 +3555,9 @@ class MainWindow(QMainWindow):
         try:
             self.mqtt_reset = mqtt_bridge.ResetListener(
                 self.mqtt_cfg, self._mqtt_reset).start()
+            self.mqtt_reset_combat = mqtt_bridge.ResetListener(
+                self.mqtt_cfg, self._mqtt_reset_combat,
+                topic="eve/hold/reset_combat").start()
             self._mqtt_timer.start(10000)
             self._mqtt_roster = ()
             ok, err = mqtt_bridge.publish_discovery(self.mqtt_cfg)
@@ -3716,6 +3719,15 @@ class MainWindow(QMainWindow):
             self.engine.transfer_sink_m3 += emptied
             self.engine.transfer_sink_events += 1
         log.info("mqtt: hold reset for %s", target or "?")
+        self._mqtt_publish()
+
+    def _mqtt_reset_combat(self, payload: str):
+        """The screen's RESET on the combat page: zero the fight. The live
+        rings are already self-expiring, so this clears the counters that
+        otherwise outlive the window: crit/waste and the break tallies.
+        Runs on the listener thread."""
+        cleared = self.engine.reset_combat()
+        log.info("mqtt: combat reset (%d break counter(s))", cleared)
         self._mqtt_publish()
 
     def _rock_alert(self, c):

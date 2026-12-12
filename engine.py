@@ -1273,6 +1273,25 @@ class Engine:
         self.save_state()
         return emptied
 
+    def reset_combat(self) -> int:
+        """The fight is over: zero every combat counter and clear the
+        live rings, so a reused window starts from a clean page. The hold
+        numbers stay untouched -- a reset on the combat page asks for the
+        fight to be forgotten, not the cargo."""
+        cleared = 0
+        now = time.time()
+        for c in self.chars.values():
+            c.combat_events.clear()
+            c.ewar_events.clear()
+            for attr in ("rock_breaks", "crystal_breaks"):
+                if getattr(c, attr, 0):
+                    cleared += 1
+                setattr(c, attr, 0)
+        self.stats["crit_events"] = 0
+        self.stats["crit_units"] = 0
+        self.save_state()
+        return cleared
+
     def sink_reset(self):
         """The hauler unloaded: raw and compressed stacks both left."""
         self.transfer_sink_m3 = 0.0
