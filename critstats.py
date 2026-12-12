@@ -17,7 +17,7 @@ Two behaviours matter and are pinned by the tests:
 
 Drone ticks are excluded from the denominator: a mining drone yields 6-7
 units per cycle and cannot score a critical success, so counting them halves
-the apparent rate (measured 1.32 % instead of 2.4 % on miner2's logs).
+the apparent rate (measured 1.32 % instead of 2.4 % on a real fleet's logs).
 """
 
 from __future__ import annotations

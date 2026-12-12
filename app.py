@@ -62,8 +62,8 @@ ORCA_SINK_M3 = 187500.0   # Orca ore hold at Industrial Command Ships V
 def sink_label(settings) -> str:
     """The sink row's name, told by who flies the hauler.
 
-    "hauler's Orca (transfers)" beats "Orca" because the fleet knows the
-    pilot. Falls back to the generic name when unset.
+    "<pilot>'s Orca (transfers)" beats "Orca" because the fleet knows
+    the pilot. Falls back to the generic name when unset.
     """
     pilot = str(settings.data.get("sink_pilot") or "").strip()
     return (f"❚ {pilot}'s Orca (transfers)" if pilot
@@ -247,10 +247,10 @@ DEFAULT_SETTINGS = {
     "log_dir": "",   # "" = auto-detect the active user's Documents/EVE/logs/Gamelogs
     "debug_verbose": False,
     # The hauler pilot: the character whose ore hold RECEIVES the fleet's
-    # transfers (in this fleet hauler flies the Orca). Resetting this
+    # transfers (the hauler pilot, typically in an Orca). Resetting this
     # pilot's hold does NOT feed the sink -- it IS the sink. Empty = the
     # sink feature is off (every reset is treated as a real unload).
-    "sink_pilot": "hauler",
+    "sink_pilot": "",
     "sink_capacity_m3": 187500.0,   # Orca ore hold, ICS V
     "threshold_pct": 90.0,
     "rearm_margin_pct": 5.0,
@@ -301,7 +301,7 @@ DEFAULT_SETTINGS = {
     "notify_ntfy": False,      # push to your phone via ntfy.sh
     "ntfy_topic": "",
     "notify_ha": False,        # spoken announcement via Home Assistant TTS
-    "ha_url": "http://192.168.1.72:8123",
+    "ha_url": "",
     "ha_token": "",            # long-lived access token
     "ha_tts_entity": "tts.google_translate_fr_fr",
     "ha_speaker": "media_player.audio_kit_voix_audio_kit",
@@ -2789,7 +2789,7 @@ class SettingsDialog(DarkDialog):
         # Empty host disables it, so an untouched profile keeps the watcher
         # entirely local.
         self.mqtt_host = QLineEdit(str(settings["mqtt_host"]))
-        self.mqtt_host.setPlaceholderText("192.168.1.72 (empty = off)")
+        self.mqtt_host.setPlaceholderText("broker.example (empty = off)")
         self.mqtt_port = QSpinBox()
         self.mqtt_port.setRange(1, 65535)
         self.mqtt_port.setValue(int(settings["mqtt_port"] or 1883))

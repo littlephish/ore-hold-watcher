@@ -79,7 +79,7 @@ def _open(cfg: dict, client_id: str) -> socket.socket:
 
 
 def slug(name: str) -> str:
-    """HA-safe identity for a pilot name: 'miner2' -> 'miner2_slug'."""
+    """HA-safe identity for a pilot name: 'Fancy Name' -> 'fancy_name'."""
     return re.sub(r"[^a-z0-9]+", "_", str(name).lower()).strip("_") or "pilot"
 
 
