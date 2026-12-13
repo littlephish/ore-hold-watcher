@@ -2446,24 +2446,55 @@ class LedgerDialog(DarkDialog):
 # Settings dialog
 # ---------------------------------------------------------------------------
 
-# (ship, base ore hold m3, ore hold at relevant skill V, bonus skill)
-# Sources: EVE University wiki, July 2026. Retriever/Mackinaw holds grow
-# +5%/level of Mining Barge; Porpoise/Orca +5%/level of Industrial Command
-# Ships; Rorqual +5%/level of Capital Industrial Ships. Others are fixed.
+# (ship, base ore hold m3, bonus skills as (name, % per level))
+#
+# The numbers are the game's own, read from generalMiningHoldCapacity and the
+# per-ship bonus attributes in the static data export -- not from a wiki
+# table. That distinction matters: a wiki row said the Mackinaw held 28,000
+# and ignored the Exhumers half of its bonus, so the app showed 35,000 while
+# the ship in space held 42,525.
+#
+# The hold is base * (1 + sum(rate * level)): retriever +5%/Mining Barge;
+# Mackinaw +5%/Mining Barge AND +2.5%/Exhumers; Porpoise/Orca +5%/Industrial
+# Command Ships; Rorqual has no bonus at all (its 300,000 is flat).
 SHIP_ORE_HOLDS = [
-    ("Venture",   5000,   5000,  ""),
-    ("Covetor",   9000,   9000,  ""),
-    ("Hulk",      11500,  11500, ""),
-    ("Prospect",  12500,  12500, ""),
-    ("Procurer",  16000,  16000, ""),
-    ("Skiff",     18500,  18500, ""),
-    ("Endurance", 19000,  19000, ""),
-    ("Retriever", 27500,  34375, "Mining Barge V"),
-    ("Mackinaw",  28000,  35000, "Mining Barge V"),
-    ("Porpoise",  50000,  62500, "Industrial Command Ships V"),
-    ("Orca",      150000, 187500, "Industrial Command Ships V"),
-    ("Rorqual",   300000, 375000, "Capital Industrial Ships V"),
+    ("Venture",   5000,   []),
+    ("Covetor",   9000,   []),
+    ("Hulk",      11500,  []),
+    ("Prospect",  12500,  []),
+    ("Procurer",  16000,  []),
+    ("Skiff",     18500,  []),
+    ("Endurance", 19000,  []),
+    ("Retriever", 27500,  [("Mining Barge", 5.0)]),
+    ("Mackinaw",  31500,  [("Mining Barge", 5.0), ("Exhumers", 2.5)]),
+    ("Porpoise",  50000,  [("Industrial Command Ships", 5.0)]),
+    ("Orca",      150000, [("Industrial Command Ships", 5.0)]),
+    ("Rorqual",   300000, []),
 ]
+
+
+def ship_hold(base: float, bonus: list, levels: dict | None = None) -> float:
+    """The ore hold at the given skill levels (default: every skill at V).
+
+    One function so the settings table, the profile binding and the nudge
+    all agree on what "max skill" means -- the old hard-coded second column
+    is what let the Mackinaw drift.
+    """
+    mult = 1.0
+    for name, rate in bonus:
+        level = 5 if not levels else int(levels.get(name, 5))
+        mult += rate * level / 100.0
+    return base * mult
+
+
+def ship_hold_at_v(base: float, bonus: list) -> float:
+    return ship_hold(base, bonus, None)
+
+
+def ship_skill_label(bonus: list) -> str:
+    """'Mining Barge V + Exhumers V' for the tooltip; '' when the hold is fixed."""
+    return " + ".join(f"{n} V" for n, _ in bonus)
+
 
 
 def ship_max_hold(capacity: float) -> float:
@@ -2471,7 +2502,7 @@ def ship_max_hold(capacity: float) -> float:
     likely belongs to: the smallest max-skill (level-V) value >= capacity.
     Used to bound the 'resize' nudge - a hold over its own ship's max is
     estimate drift, not a too-small capacity, so we stop nudging there."""
-    at_vs = sorted(v for _, _, v, _ in SHIP_ORE_HOLDS)
+    at_vs = sorted(ship_hold_at_v(base, bonus) for _, base, bonus in SHIP_ORE_HOLDS)
     return next((a for a in at_vs if a >= capacity - 1), at_vs[-1])
 
 
@@ -2488,10 +2519,12 @@ class OreHoldInfoDialog(DarkDialog):
         self.tree.setHeaderLabels(["Ship", "Base m³", "Max-skill m³"])
         self.tree.setRootIsDecorated(False)
         orca_item = None
-        for ship, base, at_v, skill in SHIP_ORE_HOLDS:
-            it = QTreeWidgetItem([ship, f"{base:,}", f"{at_v:,}"])
-            if skill:
-                it.setToolTip(2, f"with {skill}")
+        for ship, base, bonus in SHIP_ORE_HOLDS:
+            at_v = ship_hold_at_v(base, bonus)
+            it = QTreeWidgetItem([ship, f"{base:,}", f"{at_v:,.0f}"])
+            label = ship_skill_label(bonus)
+            if label:
+                it.setToolTip(2, f"with {label}")
             self.tree.addTopLevelItem(it)
             if ship == "Orca":
                 orca_item = it
@@ -3810,9 +3843,11 @@ class MainWindow(QMainWindow):
         entry = next((e for e in SHIP_ORE_HOLDS if e[0] == ship), None)
         if not entry:
             return
-        _, cap_v, cap_maxv, skill = entry
-        skill_known = not skill
-        self.engine.set_ship(name, ship, cap_maxv if skill_known else cap_v)
+        _, base, bonus = entry
+        levels = self._ask_bonus_levels(name, bonus)
+        if levels is None:
+            return
+        self.engine.set_ship(name, ship, round(ship_hold(base, bonus, levels), 1))
         # The engine's hauler semantics key on sink_pilot; sync it when the
         # chosen ship IS a hauler (only one hauler per fleet makes sense).
         if ship in self.HAULER_SHIPS:
@@ -3820,6 +3855,25 @@ class MainWindow(QMainWindow):
             self.settings.save()
         self.engine.sink_pilot = str(self.settings.data.get("sink_pilot") or "")
         self.refresh()
+
+    def _ask_bonus_levels(self, name: str, bonus: list) -> dict | None:
+        """Ask the skill levels that grow this hold; None if cancelled.
+
+        The ore hold is not a property of the hull alone -- the Mackinaw's
+        is base * (1 + 5%/Mining Barge + 2.5%/Exhumers), so binding a profile
+        without them would set a capacity the ship left dock with. Levels
+        default to V, which is what the table used to assume silently.
+        """
+        levels: dict[str, int] = {}
+        for skill, _rate in bonus:
+            default = 5
+            val, ok = QInputDialog.getInt(
+                self, "Ore hold",
+                f"{skill} level for {self.disp(name)}", default, 0, 5, 1)
+            if not ok:
+                return None
+            levels[skill] = val
+        return levels
 
     def capacity_char(self, name: str):
         c = self.engine.char(name)
@@ -3842,7 +3896,8 @@ class MainWindow(QMainWindow):
         est_round = int(round(c.est_m3 / 500.0) * 500)   # tidy number
         options = []
         if target > c.capacity + 1:
-            ship = next((n for n, b, a, _ in SHIP_ORE_HOLDS if a == target), "")
+            ship = next((n for n, b, bonus in SHIP_ORE_HOLDS
+                         if abs(ship_hold_at_v(b, bonus) - target) < 1), "")
             options.append((f"{target:,.0f} m³  ({ship} max skill)",
                             float(target)))
         options.append((f"{est_round:,} m³  (current estimate)",
