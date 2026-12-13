@@ -140,6 +140,10 @@ EWAR_WINDOW_S = 45    # an ewar cycle repeats ~every 10-20 s; a quiet 45 s
 BOOST_RING_S = 120    # boost ring: bursts re-apply every ~60 s; after 2x
                       # that with nothing, the boost is presumed down
 RATE_IDLE_S = 300     # no cycle for 5 min -> treat as not mining (no ETA)
+# A pilot is "on screen" while his client writes log lines. A strip miner
+# lands a tick every ~180 s, so the window must clear that with margin or a
+# working miner would blink out between cycles.
+ACTIVE_WINDOW_S = 300
 
 # Ticks arrive in BURSTS, not one at a time: several lasers on one ship land
 # within a few seconds of each other, and a residue line lands within 2 s of
@@ -527,6 +531,10 @@ class CharacterState:
     anchor_m3: float = 0.0
     # rolling (epoch, m3) mining events for rate/ETA; not persisted
     rate_events: deque = field(default_factory=deque)
+    # Wall clock of the newest log line this pilot wrote, any channel:
+    # mining, combat, notify. Not persisted -- a restart replays the logs
+    # and refills it, and a stale value would read as "still flying".
+    last_active_wall: float = 0.0
     # idle alert arming: starts True (disarmed) so startup replay of old
     # logs can't fire it; a recent live mining tick arms it (False), going
     # idle fires once and disarms again until mining resumes
@@ -642,6 +650,17 @@ class CharacterState:
         if not self.combat_events:
             return False
         return time.time() - self.combat_events[-1][0] <= seconds
+
+    def is_active(self, seconds: float = ACTIVE_WINDOW_S) -> bool:
+        """True while this pilot's client is still writing log lines.
+
+        The screen uses it to drop a name that went quiet: a client closed or
+        a pilot docked writes nothing at all, and a row that keeps claiming
+        0 m3/min forever is worse than no row.
+        """
+        if not self.last_active_wall:
+            return False
+        return time.time() - self.last_active_wall <= seconds
 
     def note_ewar(self, epoch: float, kind: str, who: str):
         """One electronic-warfare line. Wall-clock window like the damage
@@ -1549,6 +1568,15 @@ class Engine:
                         continue
                 events.append(ev)
                 self.stats["last_event_wall"] = now
+                # .get, not .char: a non-mining alt taking a hit must not
+                # grow a row (and a screen page) just to be timestamped.
+                # And only a FRESH line counts: the startup replay walks
+                # yesterday's logs, and stamping those would park every
+                # pilot as active for five minutes after a restart.
+                _c = self.chars.get(ev.character)
+                _ep = ts_to_epoch(ev_ts) if ev_ts else 0.0
+                if _c is not None and _ep and now - _ep <= ACTIVE_WINDOW_S:
+                    _c.last_active_wall = now
                 if isinstance(ev, MiningEvent):
                     self.stats["mining_events"] += 1
                     log.debug("mining: %s +%d %s = %.1f m3",

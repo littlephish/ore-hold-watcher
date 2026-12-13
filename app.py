@@ -3682,6 +3682,10 @@ class MainWindow(QMainWindow):
                 "rock_broken": f"{getattr(state, 'rock_breaks', 0)}",
                 "rock": rock,
                 "stall": stalled,
+                # On screen while the client is still writing lines; the
+                # panel hides a name that went quiet and brings it back on
+                # the next log line.
+                "active": "1" if state.is_active() else "0",
                 # Combat: who is shooting, who is being shot, how hard.
                 "dps_out": f"{state.combat_dps('out', 60):.0f}",
                 "dps_in": f"{state.combat_dps('in', 60):.0f}",
