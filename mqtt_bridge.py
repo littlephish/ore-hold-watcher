@@ -150,6 +150,14 @@ def pilot_discovery(pilots) -> list:
             ("sensor", f"eve_pilot_{key}_eta", {
                 "name": f"{label} full in", "unit_of_measurement": "min",
                 "icon": "mdi:timer-sand", "state_topic": f"{base}/eta"}),
+            ("sensor", f"eve_pilot_{key}_dmg_out", {
+                "name": f"{label} damage dealt", "unit_of_measurement": "HP",
+                "state_class": "measurement", "icon": "mdi:sword",
+                "state_topic": f"{base}/dmg_out"}),
+            ("sensor", f"eve_pilot_{key}_dmg_in", {
+                "name": f"{label} damage taken", "unit_of_measurement": "HP",
+                "state_class": "measurement", "icon": "mdi:shield-outline",
+                "state_topic": f"{base}/dmg_in"}),
             ("button", f"eve_pilot_{key}_reset", {
                 "name": f"Reset {label}", "icon": "mdi:restore",
                 "command_topic": "eve/hold/reset",

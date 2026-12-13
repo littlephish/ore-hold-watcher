@@ -1258,6 +1258,16 @@ class Notifier:
 # Character row widget
 # ---------------------------------------------------------------------------
 
+def fmt_dmg(value: float) -> str:
+    """Damage as a human reads it: 950 / 12.4k / 1.28M."""
+    v = float(value or 0)
+    if v >= 1_000_000:
+        return f"{v / 1_000_000:.2f}M"
+    if v >= 1_000:
+        return f"{v / 1_000:.1f}k"
+    return f"{v:.0f}"
+
+
 class CharRow(QWidget):
     def __init__(self, main: "MainWindow", name: str):
         super().__init__()
@@ -3722,6 +3732,10 @@ class MainWindow(QMainWindow):
                 # Combat: who is shooting, who is being shot, how hard.
                 "dps_out": f"{state.combat_dps('out', 60):.0f}",
                 "dps_in": f"{state.combat_dps('in', 60):.0f}",
+                # Engagement totals (this fight, reset after 2 min of
+                # silence): the panel shows what a wave actually cost.
+                "dmg_out": f"{state.dmg_out_total:.0f}",
+                "dmg_in": f"{state.dmg_in_total:.0f}",
                 "target": (state.combat_top("out", 60)[0] or "")[:40],
                 # Electronic warfare on this pilot: the kinds still cycling
                 # inside the window, joined with ';' for a single mqtt value.
@@ -4537,8 +4551,13 @@ class MainWindow(QMainWindow):
         who_in, amt_in = c.combat_top("in", 60)
         t_out = f"{who} ({amt:,})" if who else "—"
         t_in = f"{who_in}" if who_in else "—"
+        fight = c.fight_summary()
+        dealt = fmt_dmg(fight["out"])
+        taken = fmt_dmg(fight["in"])
         row.cb_label.setText(
-            f"→ {dps_out:,.0f} dps to {t_out} · ← {dps_in:,.0f} dps from {t_in}")
+            f"→ {dps_out:,.0f} dps to {t_out} · ← {dps_in:,.0f} dps from {t_in}"
+            f"\n⚔ dealt {dealt} · taken {taken}"
+            f"  ({int(fight['seconds'])} s)")
         row.cb_label.setVisible(True)
 
     def _update_combat_strip(self):

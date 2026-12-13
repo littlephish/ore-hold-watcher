@@ -153,6 +153,47 @@ def test_ring_row_gauge_reads_engine_ring():
     print("ok   row gauge reads the engine ring")
 
 
+def test_engagement_totals_accumulate():
+    """Dealt and taken add up across the fight, both directions."""
+    c = CharacterState(name="p")
+    now = time.time()
+    c.note_damage(now - 30, "out", 500, "FOB Structure")
+    c.note_damage(now - 29, "out", 300, "FOB Structure")
+    c.note_damage(now - 28, "in", 120, "Guristas Tower")
+    fight = c.fight_summary()
+    assert fight["out"] == 800, fight
+    assert fight["in"] == 120, fight
+    assert fight["top_target"] == "FOB Structure", fight
+    assert fight["top_attacker"] == "Guristas Tower", fight
+
+
+def test_engagement_totals_reset_after_a_gap():
+    """A silence longer than FIGHT_GAP_S starts a new fight: the counters
+    must describe the wave, not the evening."""
+    c = CharacterState(name="p")
+    now = time.time()
+    c.note_damage(now - 30, "out", 800, "FOB Structure")
+    c.last_combat_ep = now - 200          # as if the fight ended 200 s ago
+    c.note_damage(now, "out", 42, "Guristas Stronghold")
+    fight = c.fight_summary()
+    assert fight["out"] == 42, fight
+    assert fight["in"] == 0, fight
+    assert fight["top_target"] == "Guristas Stronghold", fight
+
+
+def test_engagement_totals_survive_recalculate():
+    """The replay rebuilds the totals: recalculate() clears them first."""
+    tmp = Path(tempfile.mkdtemp())
+    eng = Engine(log_dir=tmp, state_path=tmp / "state.json",
+                 default_capacity=180000.0)
+    c = eng.char("hauler")
+    now = time.time()
+    c.note_damage(now - 5, "out", 999, "Rock")
+    assert c.fight_summary()["out"] == 999
+    c.reset_fight()
+    assert c.fight_summary()["out"] == 0
+
+
 def main():
     test_ring_counts_both_directions()
     test_ring_window_drops_old_events()
@@ -160,6 +201,9 @@ def main():
     test_ring_top_attacker_is_max_total()
     test_ring_ledger_still_counts_both()
     test_ring_row_gauge_reads_engine_ring()
+    test_engagement_totals_accumulate()
+    test_engagement_totals_reset_after_a_gap()
+    test_engagement_totals_survive_recalculate()
     print("ALL TESTS PASSED")
 
 

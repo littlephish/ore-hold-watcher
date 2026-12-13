@@ -137,6 +137,9 @@ RATE_WINDOW_S = 600   # mining rate = volume over the last 10 minutes
 COMBAT_WINDOW_S = 60  # combat ring: dps gauges over the last minute
 EWAR_WINDOW_S = 45    # an ewar cycle repeats ~every 10-20 s; a quiet 45 s
                       # window means the module stopped cycling on us
+FIGHT_GAP_S = 120      # no combat line for 2 min ends the engagement: the
+                      # damage counters reset, so the numbers describe THIS
+                      # fight and not a whole evening of shooting
 BOOST_RING_S = 120    # boost ring: bursts re-apply every ~60 s; after 2x
                       # that with nothing, the boost is presumed down
 RATE_IDLE_S = 300     # no cycle for 5 min -> treat as not mining (no ETA)
@@ -589,6 +592,38 @@ class CharacterState:
     # the same reason rate/ore_ticks are not -- the replay refills it, and a
     # persisted total would double on every restart (the anchor rule again).
     combat_events: deque = field(default_factory=deque)
+
+    # Damage totals for the current engagement. The ring answers "how hard
+    # right now"; these answer "how much in this fight", which is the number
+    # a FOB wave is judged on. Fed only by fresh lines (the ring's own gate),
+    # so a replay cannot double them, and reset by a FIGHT_GAP_S silence.
+    dmg_out_total: float = 0.0
+    dmg_in_total: float = 0.0
+    dmg_out_by: dict = field(default_factory=dict)
+    dmg_in_by: dict = field(default_factory=dict)
+    fight_start_ep: float = 0.0
+    last_combat_ep: float = 0.0
+
+    def reset_fight(self):
+        self.dmg_out_total = 0.0
+        self.dmg_in_total = 0.0
+        self.dmg_out_by.clear()
+        self.dmg_in_by.clear()
+        self.fight_start_ep = 0.0
+        self.last_combat_ep = 0.0
+
+    def fight_summary(self) -> dict:
+        """(out, in, seconds, top_target, top_attacker) for this engagement."""
+        top_t = max(self.dmg_out_by.items(), key=lambda kv: kv[1]) \
+            if self.dmg_out_by else ("", 0.0)
+        top_a = max(self.dmg_in_by.items(), key=lambda kv: kv[1]) \
+            if self.dmg_in_by else ("", 0.0)
+        dur = (self.last_combat_ep - self.fight_start_ep
+               if self.fight_start_ep and self.last_combat_ep else 0.0)
+        return {"out": self.dmg_out_total, "in": self.dmg_in_total,
+                "seconds": max(0.0, dur),
+                "top_target": top_t[0], "top_target_dmg": top_t[1],
+                "top_attacker": top_a[0], "top_attacker_dmg": top_a[1]}
     # Electronic warfare ring: (epoch, kind, attacker) per ewar line the
     # client writes. Never persisted, same replay logic as combat_events:
     # the panel wants "what is on me right now", not a lifetime total.
@@ -612,6 +647,20 @@ class CharacterState:
         if time.time() - epoch > COMBAT_WINDOW_S:
             return                # old replay; the gauge would read "under fire"
         self.combat_events.append((epoch, direction, int(amount), who))
+        # Engagement totals. A silence longer than FIGHT_GAP_S means a new
+        # fight: reset before adding, so the counters never blend two waves.
+        if (self.last_combat_ep and
+                epoch - self.last_combat_ep > FIGHT_GAP_S):
+            self.reset_fight()
+        if not self.fight_start_ep:
+            self.fight_start_ep = epoch
+        self.last_combat_ep = max(self.last_combat_ep, epoch)
+        if direction == "out":
+            self.dmg_out_total += int(amount)
+            self.dmg_out_by[who] = self.dmg_out_by.get(who, 0.0) + int(amount)
+        else:
+            self.dmg_in_total += int(amount)
+            self.dmg_in_by[who] = self.dmg_in_by.get(who, 0.0) + int(amount)
         # Evict on WALL CLOCK, not on the inserted event's own timestamp:
         # a replay pushes old lines after new ones, so popping from the head
         # against an old epoch would drop everything -- including events
@@ -1343,6 +1392,7 @@ class Engine:
             c.rate_events.clear()  # replay refills these; keeping them would
                                    # double-count the rate and wreck the ETA
             c.ore_ticks.clear()    # same for the per-ore rock rate history
+            c.reset_fight()        # replay rebuilds the engagement totals
             if c.target:           # and for the rock's own depletion total
                 c.target.depleted_units = 0
         self.files.clear()      # forget offsets -> re-read from byte 0
