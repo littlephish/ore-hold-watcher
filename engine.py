@@ -94,6 +94,16 @@ RESIDUE_PAIR_S = 2.0
 # Note the channel is "None", not a mining channel, so this is matched before
 # the MINING_CHANNELS filter. A gate jump always changes system, and asteroids
 # are grid-local, so it always invalidates a tracked rock.
+# "(notify) Your Mining Foreman Burst II has applied bonuses to 2 fleet
+#  members." - the Orca's boost cycle, one line per module per ~60 s.
+BOOST_RE = re.compile(
+    r"Your\s+(?P<module>[^<]+?Burst\s+(?:II|I))\b.*?"
+    r"applied bonuses to\s+(?P<recips>\d+)\s+fleet members?",
+    re.IGNORECASE,
+)
+# charges ran out: the boost went DARK until reloaded (~36 s)
+BOOST_OUT_RE = re.compile(r"(?P<module>[^<]+?Burst\s+(?:II|I))\s+has run out of charges", re.IGNORECASE)
+
 SYSTEM_CHANGE_RE = re.compile(
     r"Jumping from\s+(?P<from_sys>.+?)\s+to\s+(?P<to_sys>.+?)\s*$",
     re.IGNORECASE,
@@ -124,7 +134,19 @@ def ts_to_epoch(ts: str) -> float:
 
 
 RATE_WINDOW_S = 600   # mining rate = volume over the last 10 minutes
+COMBAT_WINDOW_S = 60  # combat ring: dps gauges over the last minute
+EWAR_WINDOW_S = 45    # an ewar cycle repeats ~every 10-20 s; a quiet 45 s
+                      # window means the module stopped cycling on us
+FIGHT_GAP_S = 120      # no combat line for 2 min ends the engagement: the
+                      # damage counters reset, so the numbers describe THIS
+                      # fight and not a whole evening of shooting
+BOOST_RING_S = 120    # boost ring: bursts re-apply every ~60 s; after 2x
+                      # that with nothing, the boost is presumed down
 RATE_IDLE_S = 300     # no cycle for 5 min -> treat as not mining (no ETA)
+# A pilot is "on screen" while his client writes log lines. A strip miner
+# lands a tick every ~180 s, so the window must clear that with margin or a
+# working miner would blink out between cycles.
+ACTIVE_WINDOW_S = 300
 
 # Ticks arrive in BURSTS, not one at a time: several lasers on one ship land
 # within a few seconds of each other, and a residue line lands within 2 s of
@@ -165,6 +187,63 @@ EXCLUDE_MARKERS = ("residue", "wasted", "lost")
 DRONE_STOP_RE = re.compile(
     r"^(?P<module>.+?)\s+deactivates as it finds the resource",
     re.IGNORECASE)
+
+# --- crystal destroyed (volatility) ---
+# "Modulated Strip Miner II deactivates due to the destruction of the
+#  Ubiquitous Moon Mining Crystal Type A II it was fitted with."
+# The only observed signal that a crystal is gone: the client shows no wear
+# and no warning, and the module stays offline until a crystal is reloaded
+# and the module reactivated. Verified against 2026.12.08-09 logs.
+CRYSTAL_BROKEN_RE = re.compile(
+    r"^(?P<module>.+?)\s+deactivates due to the destruction of the\s+"
+    r"(?P<crystal>.+?)\s+it was fitted with",
+    re.IGNORECASE)
+
+
+# --- damage, both directions ------------------------------------------------
+# Real lines carry colour markup around every token, and the tail is not
+# fixed-width, so the quality is read from the END after stripping tags:
+#   <b>7</b> ... from <b>Serpentis Safeguard</b> - Hits
+#   45 to Serpentis Patroller - Hobgoblin I - Smashes
+#   1587 to Raeghoscon - asd[.D1CK](Tatara) - Caldari Navy Inferno HML - Hits
+COMBAT_QUALITIES = {"wrecks", "smashes", "penetrates", "hits", "grazes",
+                    "glances off", "glances", "scratches", "misses"}
+COMBAT_DAMAGE_RE = re.compile(
+    r"^(?P<dmg>\d[\d,\s.]*)\s+(?P<dir>from|to)\s+(?P<rest>.+)$",
+    re.IGNORECASE)
+COMBAT_MISS_RE = re.compile(r"^(?P<who>.+?)\s+misses\s+", re.IGNORECASE)
+
+
+def parse_damage_line(line: str):
+    """(dir, who, damage, weapon) for one damage line, else None.
+
+    Returned even when the line is incoming damage from an NPC: a ledger wants
+    everything the client saw, not only the hostile-player subset the alerts
+    act on.
+    """
+    plain = TAG_RE.sub("", line)
+    m = re.search(r"\(combat\)\s*(?P<body>.+)$", plain)
+    if not m:
+        return None
+    body = m.group("body").strip()
+    miss = COMBAT_MISS_RE.match(body)
+    if miss:
+        return ("in", miss.group("who").strip(), 0, "")
+    d = COMBAT_DAMAGE_RE.match(body)
+    if not d:
+        return None                        # EWAR, notifications: not damage
+    amount = re.sub(r"[^\d]", "", d.group("dmg"))
+    if not amount:
+        return None
+    rest = d.group("rest").strip().rstrip("-").strip()
+    parts = [x.strip() for x in rest.split(" - ")]
+    if parts and parts[-1].lower() in COMBAT_QUALITIES:
+        parts.pop()
+    weapon = parts.pop() if len(parts) > 1 else ""
+    who = " - ".join(parts) if parts else rest
+    return ("out" if d.group("dir").lower() == "to" else "in",
+            who.strip(), int(amount), weapon.strip())
+
 
 # --- combat (being attacked) ---
 # Incoming damage after tag-strip: "287 from Attacker - Smashes"
@@ -219,6 +298,14 @@ class DroneStopEvent:
 
 
 @dataclass
+class CrystalBrokenEvent:
+    character: str
+    ts: str
+    module: str = ""         # "Modulated Strip Miner II"
+    crystal: str = ""        # "Ubiquitous Moon Mining Crystal Type A II"
+
+
+@dataclass
 class CombatEvent:
     character: str
     attacker: str
@@ -234,6 +321,11 @@ class CompressionEvent:
     ore: str          # raw ore name
     delta_m3: float   # negative: how much the hold shrank
     ts: str
+    # True when the pilot compresses INTO his own ore hold (the hauler): the
+    # compressed stack stays in the hold as cargo, so the hold keeps the
+    # compressed volume instead of emptying. Set by the parser from
+    # Engine.sink_pilot (app.py's settings "sink_pilot").
+    keeps_compressed_in_hold: bool = False
 
 
 @dataclass
@@ -241,6 +333,20 @@ class ResidueEvent:
     character: str
     qty: int          # units removed from the asteroid, NOT added to the hold
     ore: str          # inferred from the preceding mining tick
+    ts: str
+
+
+@dataclass
+class BoostEvent:
+    """A fleet boost burst fired (Mining Foreman / Shield Command / ...).
+
+    Signals 'the Orca IS boosting right now' - the desk gauge only needs the
+    last-seen time, not a ledger entry: bursts re-apply every ~60 s while the
+    module cycles, and two members receiving it is the healthy state.
+    """
+    character: str
+    module: str        # e.g. "Mining Foreman Burst II"
+    recipients: int    # fleet members reached (1 = alone, 2 = healthy pair)
     ts: str
 
 
@@ -428,18 +534,100 @@ class CharacterState:
     anchor_m3: float = 0.0
     # rolling (epoch, m3) mining events for rate/ETA; not persisted
     rate_events: deque = field(default_factory=deque)
+    # Wall clock of the newest log line this pilot wrote, any channel:
+    # mining, combat, notify. Not persisted -- a restart replays the logs
+    # and refills it, and a stale value would read as "still flying".
+    last_active_wall: float = 0.0
     # idle alert arming: starts True (disarmed) so startup replay of old
     # logs can't fire it; a recent live mining tick arms it (False), going
     # idle fires once and disarms again until mining resumes
     idle_notified: bool = True
     # scanned-rock countdown (see TargetRock); persisted via save_state
     target: "TargetRock | None" = None
+    # The ship this pilot flies: selects the ore-hold profile (capacity and
+    # semantics: a hauler compresses in hold, a miner compresses to unload).
+    # Persisted via save_state; empty = no profile set yet.
+    ship: str = ""
+    # Unknown keys from newer state files survive a read-modify-write cycle:
+    # an older process must not erase fields it doesn't know about.
+    extra_state: dict = field(default_factory=dict)
+    # Boost ring: (epoch, recipients) for recent fleet-boost bursts this
+    # pilot fired. Not persisted; the replay refills it like combat_events.
+    boost_events: deque = field(default_factory=deque)
+
+    def note_boost(self, epoch: float, recipients: int):
+        if not epoch:
+            return
+        if time.time() - epoch > BOOST_RING_S:
+            return
+        self.boost_events.append((epoch, recipients))
+        while (self.boost_events and
+               time.time() - self.boost_events[0][0] > BOOST_RING_S):
+            self.boost_events.popleft()
+
+    def boost_state(self) -> tuple[str, int]:
+        """(state, recipients): 'boosting' / 'expired' / '-'.
+
+        'boosting' only while the last burst (within the ring) actually
+        reached someone; an out-of-charges line (recipients 0) is read as
+        'expired' even though the event itself is fresh.
+        """
+        if not self.boost_events:
+            return "-", 0
+        ep, recips = self.boost_events[-1]
+        fresh = time.time() - ep <= BOOST_RING_S
+        if fresh and recips > 0:
+            return "boosting", recips
+        if recips == 0:
+            return "expired", 0
+        return "expired", recips
     # rolling (epoch, ore, units) for EVERY ore this pilot ticked - mined AND
     # residue. Rate history is a property of the ship, not of the rock, so it
     # is kept per ore and independent of any scan anchor: that is what lets a
     # freshly pasted scan have an ETA immediately instead of measuring from
     # scratch. Not persisted; the startup replay refills it.
     ore_ticks: deque = field(default_factory=deque)
+    # Combat ring, the mining ledger's twin: (epoch, dir, amount, attacker)
+    # for every damage line the client wrote, in and out. Not persisted for
+    # the same reason rate/ore_ticks are not -- the replay refills it, and a
+    # persisted total would double on every restart (the anchor rule again).
+    combat_events: deque = field(default_factory=deque)
+
+    # Damage totals for the current engagement. The ring answers "how hard
+    # right now"; these answer "how much in this fight", which is the number
+    # a FOB wave is judged on. Fed only by fresh lines (the ring's own gate),
+    # so a replay cannot double them, and reset by a FIGHT_GAP_S silence.
+    dmg_out_total: float = 0.0
+    dmg_in_total: float = 0.0
+    dmg_out_by: dict = field(default_factory=dict)
+    dmg_in_by: dict = field(default_factory=dict)
+    fight_start_ep: float = 0.0
+    last_combat_ep: float = 0.0
+
+    def reset_fight(self):
+        self.dmg_out_total = 0.0
+        self.dmg_in_total = 0.0
+        self.dmg_out_by.clear()
+        self.dmg_in_by.clear()
+        self.fight_start_ep = 0.0
+        self.last_combat_ep = 0.0
+
+    def fight_summary(self) -> dict:
+        """(out, in, seconds, top_target, top_attacker) for this engagement."""
+        top_t = max(self.dmg_out_by.items(), key=lambda kv: kv[1]) \
+            if self.dmg_out_by else ("", 0.0)
+        top_a = max(self.dmg_in_by.items(), key=lambda kv: kv[1]) \
+            if self.dmg_in_by else ("", 0.0)
+        dur = (self.last_combat_ep - self.fight_start_ep
+               if self.fight_start_ep and self.last_combat_ep else 0.0)
+        return {"out": self.dmg_out_total, "in": self.dmg_in_total,
+                "seconds": max(0.0, dur),
+                "top_target": top_t[0], "top_target_dmg": top_t[1],
+                "top_attacker": top_a[0], "top_attacker_dmg": top_a[1]}
+    # Electronic warfare ring: (epoch, kind, attacker) per ewar line the
+    # client writes. Never persisted, same replay logic as combat_events:
+    # the panel wants "what is on me right now", not a lifetime total.
+    ewar_events: deque = field(default_factory=deque)
 
     def note_tick(self, epoch: float, ore: str, units: int):
         """Record one mining/residue tick for the rolling rate window."""
@@ -449,6 +637,106 @@ class CharacterState:
         while (self.ore_ticks and
                epoch - self.ore_ticks[0][0] > RATE_WINDOW_S):
             self.ore_ticks.popleft()
+
+    def note_damage(self, epoch: float, direction: str, amount: int,
+                    who: str):
+        """One damage line for the combat ring. Same rolling-window shape as
+        note_tick: the replay refills it, so nothing here is persisted."""
+        if not epoch:
+            return
+        if time.time() - epoch > COMBAT_WINDOW_S:
+            return                # old replay; the gauge would read "under fire"
+        self.combat_events.append((epoch, direction, int(amount), who))
+        # Engagement totals. A silence longer than FIGHT_GAP_S means a new
+        # fight: reset before adding, so the counters never blend two waves.
+        if (self.last_combat_ep and
+                epoch - self.last_combat_ep > FIGHT_GAP_S):
+            self.reset_fight()
+        if not self.fight_start_ep:
+            self.fight_start_ep = epoch
+        self.last_combat_ep = max(self.last_combat_ep, epoch)
+        if direction == "out":
+            self.dmg_out_total += int(amount)
+            self.dmg_out_by[who] = self.dmg_out_by.get(who, 0.0) + int(amount)
+        else:
+            self.dmg_in_total += int(amount)
+            self.dmg_in_by[who] = self.dmg_in_by.get(who, 0.0) + int(amount)
+        # Evict on WALL CLOCK, not on the inserted event's own timestamp:
+        # a replay pushes old lines after new ones, so popping from the head
+        # against an old epoch would drop everything -- including events
+        # that are current.
+        now = time.time()
+        while (self.combat_events and
+               now - self.combat_events[0][0] > COMBAT_WINDOW_S):
+            self.combat_events.popleft()
+
+    def combat_dps(self, direction: str, seconds: float) -> float:
+        """Damage per second over the trailing `seconds`, one direction."""
+        now = time.time()
+        total = 0
+        for ep, d, amt, _who in self.combat_events:
+            if d != direction:
+                continue
+            if now - ep <= seconds:
+                total += amt
+        return total / seconds
+
+    def combat_top(self, direction: str, seconds: float) -> tuple[str, int]:
+        """(who, total damage) over the trailing window, or ("", 0)."""
+        now = time.time()
+        acc: dict[str, int] = {}
+        for ep, d, amt, who in self.combat_events:
+            if d != direction or now - ep > seconds:
+                continue
+            acc[who] = acc.get(who, 0) + amt
+        if not acc:
+            return "", 0
+        top = max(acc.items(), key=lambda kv: kv[1])
+        return top
+
+    def combat_under_fire(self, seconds: float = 30.0) -> bool:
+        """True while damage is still arriving (or just stopped)."""
+        if not self.combat_events:
+            return False
+        return time.time() - self.combat_events[-1][0] <= seconds
+
+    def is_active(self, seconds: float = ACTIVE_WINDOW_S) -> bool:
+        """True while this pilot's client is still writing log lines.
+
+        The screen uses it to drop a name that went quiet: a client closed or
+        a pilot docked writes nothing at all, and a row that keeps claiming
+        0 m3/min forever is worse than no row.
+        """
+        if not self.last_active_wall:
+            return False
+        return time.time() - self.last_active_wall <= seconds
+
+    def note_ewar(self, epoch: float, kind: str, who: str):
+        """One electronic-warfare line. Wall-clock window like the damage
+        ring: a replay line older than EWAR_WINDOW_S is dropped so a
+        restart never shows a jam that is long over."""
+        if not epoch:
+            return
+        if time.time() - epoch > EWAR_WINDOW_S:
+            return
+        self.ewar_events.append((epoch, kind, who))
+        now = time.time()
+        while (self.ewar_events and
+               now - self.ewar_events[0][0] > EWAR_WINDOW_S):
+            self.ewar_events.popleft()
+
+    def ewar_active(self) -> list[tuple[str, str]]:
+        """[(kind, latest attacker)] still inside the window, most recent
+        first, one entry per kind (the newest attacker of that kind)."""
+        now = time.time()
+        acc: dict[str, tuple[float, str]] = {}
+        for ep, kind, who in self.ewar_events:
+            if now - ep > EWAR_WINDOW_S:
+                continue
+            if kind not in acc or ep > acc[kind][0]:
+                acc[kind] = (ep, who)
+        return sorted(((k, w) for k, (_ep, w) in acc.items()),
+                      key=lambda kv: -acc[kv[0]][0])
 
     def ore_tick_times(self, ore: str) -> list[tuple[float, int]]:
         """[(epoch, units)] for one ore, oldest first."""
@@ -653,6 +941,10 @@ class Engine:
                  sde_paths: list[Path] | None = None):
         self.log_dir = Path(log_dir)
         self.state_path = Path(state_path)
+        # Set by app.py when a collector is configured: every line that parses
+        # into an event is also queued for forwarding, raw. None by default, so
+        # the engine keeps working with no network at all.
+        self.forwarder = None
         self.lookback_hours = lookback_hours
         self.default_capacity = default_capacity
         # True = user moves compressed ore out of the ore hold (fleet hangar,
@@ -663,6 +955,28 @@ class Engine:
         # when False, (combat) lines are skipped at the parser level -
         # no combat scanning happens at all
         self.combat_enabled = combat_enabled
+        # The hauler pilot (flies the Orca): compresses INTO his own ore
+        # hold, so his compression keeps the compressed stack as cargo.
+        # app.py sets this from settings "sink_pilot".
+        self.sink_pilot: str = ""
+        # Fleet ore sink: a hold reset on a miner usually means "the pilot
+        # emptied the hold into the hauler" (an Orca, in this fleet). The
+        # gamelog has NO line for a player-to-player transfer (checked: only
+        # container-proximity and eject notices exist), so the Orca hold
+        # cannot observe itself - it is the residual of every miner reset.
+        # Not persisted in save_state (the anchor rule applies: a restart
+        # replays the logs, and the fills would be re-derived); a manual
+        # sink-reset button clears it at unload time.
+        self.transfer_sink_m3 = 0.0
+        self.transfer_sink_events = 0
+        # The Orca carries TWO stacks: the raw ore transferred in (above),
+        # and the compressed ore produced by compressing in place. A hauler
+        # compression converts raw volume into compressed volume: the raw
+        # residual shrinks by the stack consumed and the compressed stack
+        # grows by its (tiny) replacement volume. Attribution is best-effort
+        # - the log never says WHICH raw stack was compressed, so raw is
+        # consumed first and the hold's own mining covers the rest.
+        self.sink_compressed_m3 = 0.0
         self.drone_enabled = False   # scan (notify) for mining-drone stops
         # daily mining ledger: per UTC day, per character, units by ore.
         # "marks" holds a per-character high-water log timestamp so replays
@@ -677,8 +991,14 @@ class Engine:
         # activity: day -> char -> state -> seconds spent in that state
         #         (mining / idle / full / offline). Forward-accumulated from
         #         live ticks by the GUI; not derived from logs on replay.
+        # combat:  day -> char -> {"out": {module: {n, dmg, best}},
+        #                          "in":  {source: {n, dmg, best}}}
+        # combat_reads: file -> high-water line, the same replay-safe position
+        #          the mining ledger keeps in "reads" (separate because a
+        #          combat line must not advance the mining cursor).
         self.ledger = {"marks": {}, "mark_counts": {}, "reads": {},
-                       "days": {}, "prices": {}, "activity": {}}
+                       "days": {}, "prices": {}, "activity": {},
+                       "combat": {}, "combat_reads": {}}
         # per-run, per-character (ts, ticks seen in that second) - see
         # _tick_ordinal
         self._seen_at: dict[str, tuple[str, int]] = {}
@@ -716,8 +1036,23 @@ class Engine:
             data = json.loads(self.state_path.read_text(encoding="utf-8"))
         except Exception:
             return
+        # Older state files may carry the hauler's pseudo-row as a real
+        # character (a name-mismatch once leaked it into engine.chars, where
+        # it accrued activity time and was published as a pilot page). The
+        # pseudo-row is display-only: anything starting with the sink glyph
+        # is dropped on load, and must never be re-saved.
+        sink_names = [n for n in list(data.get("characters", {}))
+                      if n.startswith("\u275a")]
+        for n in sink_names:
+            log.warning("load_state: dropping pseudo-pilot sink character %s", n)
+            data["characters"].pop(n, None)
         for name, d in data.get("characters", {}).items():
             anchor_m3 = float(d.get("anchor_m3", 0.0))
+            rock_breaks = int(d.get("rock_breaks", 0))
+            crystal_breaks = int(d.get("crystal_breaks", 0))
+            # appliqués après création, dans extra
+            d.pop("rock_breaks", None)
+            d.pop("crystal_breaks", None)
             self.chars[name] = CharacterState(
                 name=name,
                 est_m3=anchor_m3,  # replaying the logs adds post-anchor events
@@ -726,7 +1061,15 @@ class Engine:
                 notified=bool(d.get("notified", False)),
                 anchor_ts=str(d.get("anchor_ts", "")),
                 anchor_m3=anchor_m3,
+                ship=str(d.get("ship", "")),
             )
+            KNOWN = {"capacity", "last_event", "notified", "anchor_ts",
+                     "anchor_m3", "ship", "target"}
+            extra = {k: v for k, v in d.items() if k not in KNOWN}
+            self.chars[name].rock_breaks = rock_breaks
+            self.chars[name].crystal_breaks = crystal_breaks
+            if extra:
+                self.chars[name].extra_state = extra
             td = d.get("target")
             if isinstance(td, dict) and td.get("ore"):
                 self.chars[name].target = TargetRock(
@@ -745,7 +1088,12 @@ class Engine:
         for c in self.chars.values():
             d = {"capacity": c.capacity, "last_event": c.last_event,
                  "notified": c.notified, "anchor_ts": c.anchor_ts,
-                 "anchor_m3": c.anchor_m3}
+                 "anchor_m3": c.anchor_m3, "ship": getattr(c, "ship", ""),
+                 # evidence-based counters: the log line is the proof
+                 }
+            d.update(getattr(c, "extra_state", {}))
+            d["rock_breaks"] = getattr(c, "rock_breaks", 0)
+            d["crystal_breaks"] = getattr(c, "crystal_breaks", 0)
             if c.target:
                 # Only the ANCHOR is persisted, exactly like anchor_ts /
                 # anchor_m3 for the hold. depleted_units is a running total of
@@ -761,7 +1109,13 @@ class Engine:
         data = {"characters": chars}
         try:
             self.state_path.parent.mkdir(parents=True, exist_ok=True)
-            self.state_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+            # Write-then-rename: a kill during the write left a zero-byte file,
+            # and the next start then had no anchors at all -- which is how a
+            # display ends up showing 0 % on a hold that was full. Rename is
+            # atomic, so the old file stays valid until the new one is complete.
+            tmp = self.state_path.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+            os.replace(tmp, self.state_path)
         except OSError:
             pass
 
@@ -777,7 +1131,9 @@ class Engine:
                                "reads": dict(data.get("reads", {})),
                                "days": data["days"],
                                "prices": dict(data.get("prices", {})),
-                               "activity": dict(data.get("activity", {}))}
+                               "activity": dict(data.get("activity", {})),
+                               "combat": dict(data.get("combat", {})),
+                               "combat_reads": dict(data.get("combat_reads", {}))}
         except Exception as e:
             log.warning("ledger load failed: %s", e)
         self._prune_reads()
@@ -823,7 +1179,9 @@ class Engine:
         activity = self.ledger.setdefault("activity", {})
         # keep window spans BOTH mined-ore days and activity days: a day can
         # have logged time-in-state without a single mining event (all idle)
-        all_days = set(days) | set(activity)
+        # Combat days count too: a day can have fought without a single ore
+        # mined, and pruning it as "not a mining day" would erase the record.
+        all_days = set(days) | set(activity) | set(self.ledger.get("combat", {}))
         keep = set(sorted(all_days)[-400:])   # ~13 months of history
         for old in [d for d in days if d not in keep]:
             days.pop(old, None)
@@ -831,11 +1189,47 @@ class Engine:
             self.ledger["prices"].pop(old, None)
         for old in [d for d in activity if d not in keep]:
             activity.pop(old, None)
+        combat = self.ledger.setdefault("combat", {})
+        for old in [d for d in combat if d not in keep]:
+            combat.pop(old, None)
         try:
             self.ledger_path.write_text(
                 json.dumps(self.ledger, indent=1), encoding="utf-8")
         except OSError as e:
             log.warning("ledger save failed: %s", e)
+
+
+    def _ledger_combat(self, character: str, line: str, fname: str,
+                       line_no: int) -> None:
+        """Accrue one damage line into the daily combat ledger, once ever.
+
+        Same contract as _ledger_add: the position (file, line) is the
+        identity, because a timestamp is second-resolution and a volley
+        reports many lines inside one second. Positions are kept separate
+        from the mining cursor so neither ledger can skip the other's lines.
+        """
+        parsed = parse_damage_line(line)
+        if parsed is None:
+            return
+        direction, who, damage, weapon = parsed
+        pos = self.ledger["combat_reads"].get(fname)
+        if pos is not None and line_no < int(pos):
+            return
+        ts = LINE_RE.match(line)
+        day = "unknown"
+        if ts:
+            # Same key format as the mining ledger ("2026.12.10"), or save_ledger
+            # prunes every combat day as if it were ancient history.
+            day = ts.group("ts")[:10]
+        per_day = self.ledger["combat"].setdefault(day, {})
+        per_char = per_day.setdefault(character, {"out": {}, "in": {}})
+        side = per_char.setdefault(direction, {})
+        key = weapon or who or "unattributed"
+        slot = side.setdefault(key, {"n": 0, "dmg": 0, "best": 0})
+        slot["n"] += 1
+        slot["dmg"] += damage
+        slot["best"] = max(slot["best"], damage)
+        self.ledger["combat_reads"][fname] = line_no + 1
 
     def _ledger_add(self, ev: MiningEvent, fname: str, line_no: int) -> bool:
         """Accrue one tick into the daily ledger, exactly once ever.
@@ -922,22 +1316,69 @@ class Engine:
             self.chars[name] = CharacterState(name=name, capacity=self.default_capacity)
         return self.chars[name]
 
-    def reset(self, name: str):
+    def reset(self, name: str):   # ORIGIN instrumentation
+        import logging, traceback
+        logging.getLogger("orewatcher.engine").info(
+            "RESET %s from:\n%s", name, "".join(traceback.format_stack()[-4:-1]))
         c = self.char(name)
+        emptied = max(0.0, c.est_m3)
         c.est_m3 = 0.0
         c.anchor_ts = now_ts()
         c.anchor_m3 = 0.0
         c.notified = False
         self.save_state()
+        return emptied
 
     def reset_all(self):
         ts = now_ts()
+        emptied = 0.0
         for c in self.chars.values():
+            emptied += max(0.0, c.est_m3)
             c.est_m3 = 0.0
             c.anchor_ts = ts
             c.anchor_m3 = 0.0
             c.notified = False
         self.save_state()
+        return emptied
+
+    def reset_combat(self) -> int:
+        """The fight is over: zero every combat counter and clear the
+        live rings, so a reused window starts from a clean page. The hold
+        numbers stay untouched -- a reset on the combat page asks for the
+        fight to be forgotten, not the cargo."""
+        cleared = 0
+        now = time.time()
+        for c in self.chars.values():
+            c.combat_events.clear()
+            c.ewar_events.clear()
+            for attr in ("rock_breaks", "crystal_breaks"):
+                if getattr(c, attr, 0):
+                    cleared += 1
+                setattr(c, attr, 0)
+        self.stats["crit_events"] = 0
+        self.stats["crit_units"] = 0
+        self.save_state()
+        return cleared
+
+    def sink_reset(self):
+        """The hauler unloaded: raw and compressed stacks both left."""
+        self.transfer_sink_m3 = 0.0
+        self.transfer_sink_events = 0
+        self.sink_compressed_m3 = 0.0
+        self.save_state()
+
+    def hauler_compressed(self, qty: int, ore: str) -> None:
+        """A hauler in-hold compression: raw -> compressed, in place."""
+        raw_vol = self.table.unit_volume(ore) or 0.0
+        raw_consumed = qty * raw_vol
+        # consume the transfer residual first; a pilot compressing his own
+        # mined ore (still in his est_m3) needs no conversion here
+        converted = min(raw_consumed, max(0.0, self.transfer_sink_m3))
+        self.transfer_sink_m3 -= converted
+        comp_vol = (self.table.unit_volume("Compressed " + ore))
+        if comp_vol is None:
+            comp_vol = raw_vol / 100.0
+        self.sink_compressed_m3 += qty * comp_vol
 
     def recalculate(self):
         """Rebuild every estimate from the logs alone: drop all anchors and
@@ -951,6 +1392,7 @@ class Engine:
             c.rate_events.clear()  # replay refills these; keeping them would
                                    # double-count the rate and wreck the ETA
             c.ore_ticks.clear()    # same for the per-ore rock rate history
+            c.reset_fight()        # replay rebuilds the engagement totals
             if c.target:           # and for the rock's own depletion total
                 c.target.depleted_units = 0
         self.files.clear()      # forget offsets -> re-read from byte 0
@@ -1064,6 +1506,15 @@ class Engine:
         c.capacity = max(1.0, float(m3))
         self.save_state()
 
+    def set_ship(self, name: str, ship: str, capacity: float) -> None:
+        """Bind a ship profile: stores the name and applies its hold size."""
+        c = self.char(name)
+        c.ship = str(ship)
+        c.capacity = max(1.0, float(capacity))
+        self.save_state()
+        log.info("ship profile: %s -> %s (hold %.0f m3)", name, ship,
+                 c.capacity)
+
     def remove(self, name: str):
         self.chars.pop(name, None)
         self.save_state()
@@ -1121,9 +1572,26 @@ class Engine:
             name = lf.character or lf.path.stem
             for i, ln in enumerate(lines):
                 line_no = lf.first_line_no + i
+                # Damage is ledger material whether or not alerts are on, and
+                # whether or not the line produced an event. BOTH sides feed
+                # the live combat ring: incoming for the dps gauge, outgoing
+                # because "what did my guns do" is the row's other half.
+                if "(combat)" in ln:
+                    self._ledger_combat(name, ln, fname, line_no)
+                    self._ring_combat(name, ln)
                 ev = self._parse_line(name, ln)
                 if ev is None:
+                    # Damage lines are data, not alerts: they must travel even
+                    # when combat alerts are switched off, because the collector
+                    # builds a ledger from them. Everything else unparsed stays
+                    # local.
+                    if self.forwarder is not None and "(combat)" in ln:
+                        self.forwarder.push(name, fname, line_no, ln)
                     continue
+                if self.forwarder is not None:
+                    # The raw line, not the parsed event: the collector owns
+                    # what a line means, and it may know more than we do.
+                    self.forwarder.push(name, fname, line_no, ln)
                 # Rock depletion runs BEFORE the hold anchor filter below:
                 # the anchor is about cargo, and a calibration newer than the
                 # scan must not silently freeze the countdown. _apply_depletion
@@ -1150,6 +1618,15 @@ class Engine:
                         continue
                 events.append(ev)
                 self.stats["last_event_wall"] = now
+                # .get, not .char: a non-mining alt taking a hit must not
+                # grow a row (and a screen page) just to be timestamped.
+                # And only a FRESH line counts: the startup replay walks
+                # yesterday's logs, and stamping those would park every
+                # pilot as active for five minutes after a restart.
+                _c = self.chars.get(ev.character)
+                _ep = ts_to_epoch(ev_ts) if ev_ts else 0.0
+                if _c is not None and _ep and now - _ep <= ACTIVE_WINDOW_S:
+                    _c.last_active_wall = now
                 if isinstance(ev, MiningEvent):
                     self.stats["mining_events"] += 1
                     log.debug("mining: %s +%d %s = %.1f m3",
@@ -1171,13 +1648,29 @@ class Engine:
                     c = self.char(ev.character)
                     c.est_m3 = c.capacity
                     c.last_event = now
+                    # The laser stopped on its own: the rock broke, the belt
+                    # emptied or a hold filled. A counter, not a guess -- the
+                    # log line is the evidence, one per incident.
+                    c.rock_breaks = getattr(c, "rock_breaks", 0) + 1
                     dirty = True
+                elif isinstance(ev, BoostEvent):
+                    ep = ts_to_epoch(ev.ts)
+                    c = self.char(ev.character)
+                    c.note_boost(ep, ev.recipients)
+                    dirty = True   # the boost chip lives on the visual row
                 elif isinstance(ev, CompressionEvent):
                     self.stats["compress_events"] += 1
-                    log.info("compress: %s %d %s -> delta %.1f m3",
-                             ev.character, ev.qty, ev.ore, ev.delta_m3)
+                    log.info("compress: %s %d %s -> delta %.1f m3%s",
+                             ev.character, ev.qty, ev.ore, ev.delta_m3,
+                             " (compressed stays in hold)" if
+                             ev.keeps_compressed_in_hold else "")
                     c = self.char(ev.character)
                     c.est_m3 = max(0.0, c.est_m3 + ev.delta_m3)
+                    if ev.keeps_compressed_in_hold:
+                        # Hauler's stack conversion: the transferred-in raw
+                        # residual loses the consumed part; the compressed
+                        # stack takes its replacement volume in the sink.
+                        self.hauler_compressed(ev.qty, ev.ore)
                     if c.est_m3 < c.capacity:
                         c.notified = False  # re-arm alert after compressing
                     c.last_event = now
@@ -1218,6 +1711,27 @@ class Engine:
             entry["lines"] = 0
             entry["bytes"] = 0
 
+    def _ring_combat(self, character: str, line: str):
+        """Feed the per-pilot combat ring from one raw (combat) line.
+
+        The ring is the live counterpart of the combat ledger: same parse,
+        same both-sides coverage, but a rolling 60 s window instead of a
+        daily total. It must not raise alerts and must not fail a line the
+        ledger is happy with -- the gauge is a convenience, the ledger is
+        the record.
+        """
+        parsed = parse_damage_line(line)
+        if parsed is None:
+            return
+        m = LINE_RE.match(line)
+        ep = ts_to_epoch(m.group("ts")) if m else 0.0
+        # Old lines from a startup replay must not sit in a ring that is read
+        # against the wall clock: gauge code treats the newest event's age as
+        # liveness, and a two-day-old fight would read as "under fire".
+        if ep and time.time() - ep > COMBAT_WINDOW_S:
+            return
+        self.char(character).note_damage(ep, parsed[0], parsed[2], parsed[1])
+
     def _parse_line(self, character: str, line: str):
         m = LINE_RE.match(line)
         if not m:
@@ -1238,6 +1752,26 @@ class Engine:
         low = msg.lower()
         if channel == "notify" and any(k in low for k in HOLD_FULL_MARKERS):
             return HoldFullEvent(character=character, ts=m.group("ts"))
+        # Before the drone branch: a crystal break matters even when drone
+        # alerts are switched off.
+        if channel == "notify":
+            xm = CRYSTAL_BROKEN_RE.search(msg)
+            if xm:
+                return CrystalBrokenEvent(
+                    character=character, ts=m.group("ts"),
+                    module=xm.group("module").strip(),
+                    crystal=xm.group("crystal").strip())
+        bm = BOOST_RE.search(msg)
+        if bm:
+            return BoostEvent(character=character,
+                              module=bm.group("module").strip(),
+                              recipients=int(bm.group("recips")),
+                              ts=m.group("ts"))
+        if BOOST_OUT_RE.search(msg):
+            return BoostEvent(character=character,
+                              module=BOOST_OUT_RE.search(msg).group("module").strip(),
+                              recipients=0,
+                              ts=m.group("ts"))
         if channel == "notify" and self.drone_enabled:
             dm = DRONE_STOP_RE.search(msg)
             if dm:
@@ -1250,6 +1784,17 @@ class Engine:
             raw_vol = self.table.unit_volume(ore)
             if qty <= 0 or raw_vol is None:
                 return None
+            hauler = (character == self.sink_pilot)
+            if hauler:
+                # The hauler compresses in place: hold shrinks by the raw
+                # stack and refills with the compressed stack, which stays.
+                comp_vol = self.table.unit_volume("Compressed " + ore)
+                if comp_vol is None:
+                    comp_vol = raw_vol / 100.0
+                delta = qty * (comp_vol - raw_vol)
+                return CompressionEvent(character=character, qty=qty, ore=ore,
+                                        delta_m3=delta, ts=m.group("ts"),
+                                        keeps_compressed_in_hold=True)
             if self.compressed_leaves_hold:
                 delta = -qty * raw_vol
             else:
@@ -1305,9 +1850,14 @@ class Engine:
         return None
 
     def _parse_combat(self, character: str, m):
-        """Incoming aggression only. Outgoing lines say 'N to X' and never
-        match. is_player uses the Name[CORP](Ship) rendering; plain-named
-        NPC rats stay is_player=False and are never alerted on."""
+        """Aggression against you, plus the outgoing line the same second.
+
+        Outgoing damage says 'N to Target - weapon - result'; it is ledger
+        material and the row wants it, but it must never count as aggression
+        against the pilot, which is why only the incoming half can become an
+        alert-bearing CombatEvent. Routed through parse_damage_line so the
+        ledger and the live ring share one reader, not two half-readers.
+        """
         msg = TAG_RE.sub("", m.group("msg")).strip()
         dm = COMBAT_DMG_RE.match(msg)
         who, kind = None, None
@@ -1322,5 +1872,8 @@ class Engine:
         is_player = bool(PLAYER_ATTACKER_RE.search(who))
         if is_player:
             log.info("combat: %s <- %s (%s)", character, who, kind)
+        if kind != "damage":
+            ep = ts_to_epoch(m.group("ts")) if m else 0.0
+            self.char(character).note_ewar(ep, kind, who)
         return CombatEvent(character=character, attacker=who, kind=kind,
                            is_player=is_player, ts=m.group("ts"))

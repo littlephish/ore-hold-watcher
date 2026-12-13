@@ -35,7 +35,7 @@ log = logging.getLogger("orewatcher.app")
 from PySide6.QtCore import Qt, QTimer, QSize, QRect
 from PySide6.QtGui import (QAction, QBrush, QColor, QIcon, QPainter, QPen,
                            QPixmap, QFont)
-from PySide6.QtWidgets import (QApplication, QComboBox, QDialog,
+from PySide6.QtWidgets import (QApplication, QComboBox, QDialog, QFrame,
                                QDialogButtonBox, QDoubleSpinBox, QFileDialog,
                                QFormLayout, QHBoxLayout, QInputDialog, QLabel,
                                QLineEdit, QMainWindow, QMenu, QMessageBox,
@@ -44,11 +44,31 @@ from PySide6.QtWidgets import (QApplication, QComboBox, QDialog,
                                QVBoxLayout, QWidget, QCheckBox)
 
 from engine import (Engine, MiningEvent, HoldFullEvent, UnknownOreEvent,
-                    CombatEvent, DroneStopEvent, fastest_rock, ts_to_epoch)
+                    BoostEvent,
+                   PLAYER_ATTACKER_RE,
+                    CombatEvent, DroneStopEvent, CrystalBrokenEvent,
+                    fastest_rock, ts_to_epoch)
+from critstats import CritCounter
 from scan import parse_scan
 from sde import update_catalog
 
 APP_NAME = "Ore Hold Watcher"
+# The hauler pseudo-row: not a gamelog character, the residual of the fleet's
+# miner resets. Name is display-only and never collides with a real pilot.
+ORCA_SINK_NAME = "❚ Orca ore hold (transfers)"
+ORCA_SINK_M3 = 187500.0   # Orca ore hold at Industrial Command Ships V
+
+
+def sink_label(settings) -> str:
+    """The sink row's name, told by who flies the hauler.
+
+    "<pilot>'s Orca (transfers)" beats "Orca" because the fleet knows
+    the pilot. Falls back to the generic name when unset.
+    """
+    pilot = str(settings.data.get("sink_pilot") or "").strip()
+    return (f"❚ {pilot}'s Orca (transfers)" if pilot
+            else ORCA_SINK_NAME)
+ORCA_SINK_M3 = 187500.0   # Orca ore hold at Industrial Command Ships V
 ORG_DIR = "OreHoldWatcher"
 # Stable Windows identity for the taskbar button and toast notifications, so
 # both behave the same however the app is launched (see set_app_user_model_id).
@@ -226,10 +246,27 @@ def detect_log_dir() -> Path:
 DEFAULT_SETTINGS = {
     "log_dir": "",   # "" = auto-detect the active user's Documents/EVE/logs/Gamelogs
     "debug_verbose": False,
+    # The hauler pilot: the character whose ore hold RECEIVES the fleet's
+    # transfers (the hauler pilot, typically in an Orca). Resetting this
+    # pilot's hold does NOT feed the sink -- it IS the sink. Empty = the
+    # sink feature is off (every reset is treated as a real unload).
+    "sink_pilot": "",
+    "sink_capacity_m3": 187500.0,   # Orca ore hold, ICS V
     "threshold_pct": 90.0,
     "rearm_margin_pct": 5.0,
     "default_capacity": 180000.0,
     "poll_seconds": 2,
+    # Optional wire to a collector (eve-strait). Empty means the watcher stays
+    # entirely local, which is its default promise.
+    "forward_url": "",
+    "forward_token": "",
+    # Optional MQTT bridge for a small screen (kiln panel, ESP32...). Empty host
+    # means no bridge: the watcher stays entirely local.
+    "mqtt_host": "",
+    "mqtt_port": 1883,
+    "mqtt_user": "",
+    "mqtt_pass": "",
+    "mqtt_prefix": "eve/hold",
     "lookback_hours": 24,
     "always_on_top": False,
     "privacy_mode": False,   # hide folder path + anonymize names (for sharing)
@@ -241,6 +278,7 @@ DEFAULT_SETTINGS = {
     "combat_alert_enabled": False,  # scan/alert on PLAYER aggression (never NPC)
     "combat_alert_cooldown_s": 120,  # per-pilot cooldown between combat alerts
     "drone_alert_enabled": False,   # alert when mining drones stop (rock depleted)
+    "boost_alert_enabled": True,    # alert when fleet boost rings go silent/out
     "drone_alert_cooldown_s": 30,   # debounce a whole flight stopping at once
     "ledger_enabled": True,        # daily per-character mined-ore ledger
     "ledger_fetch_prices": True,   # Jita prices via Fuzzwork for ISK (on)
@@ -262,6 +300,11 @@ DEFAULT_SETTINGS = {
     "discord_mention_id": "",       # user ID, @here, or <@&roleID> when custom
     "notify_ntfy": False,      # push to your phone via ntfy.sh
     "ntfy_topic": "",
+    "notify_ha": False,        # spoken announcement via Home Assistant TTS
+    "ha_url": "",
+    "ha_token": "",            # long-lived access token
+    "ha_tts_entity": "tts.google_translate_fr_fr",
+    "ha_speaker": "media_player.audio_kit_voix_audio_kit",
     "hide_idle_hours": 12,   # hide chars with no activity for this long (0 = never hide)
     "update_check": True,    # check GitHub releases for a newer exe
     "update_repo": "littlephish/ore-hold-watcher",  # GitHub owner/repo
@@ -346,6 +389,8 @@ QTabBar::tab {
     border-top-left-radius: 4px; border-top-right-radius: 4px;
 }
 QTabBar::tab:selected { background: #404249; color: #ffffff; }
+QLabel#combatLine { color: #e6c07b; font-size: 11px; }
+QLabel#combatLine.fired { color: #f2757b; font-size: 12px; font-weight: 600; }
 QTreeWidget {
     background: #1e1f22; alternate-background-color: #232428;
     border: 1px solid #1e1f22; border-radius: 4px;
@@ -901,6 +946,11 @@ class DarkDialog(QDialog):
     def showEvent(self, ev):
         super().showEvent(ev)
         style_titlebar(self)
+        # Reappearing from the tray: the periodic visual refresh was skipped
+        # while hidden (see refresh's isVisible gate), so the rows, the sink
+        # row and the combat strip can be stale right now. Zero the refresh
+        # timestamp: the next tick repaints everything immediately.
+        self._last_refresh = 0.0
 
 
 def fmt_eta(seconds: float) -> str:
@@ -1059,6 +1109,9 @@ class Notifier:
         if self.s["notify_ntfy"] and str(self.s["ntfy_topic"]).strip():
             threading.Thread(target=self._ntfy, args=(title, body),
                              daemon=True).start()
+        if self.s["notify_ha"] and str(self.s["ha_url"]).strip():
+            threading.Thread(target=self._ha_speak, args=(title, body),
+                             daemon=True).start()
 
     # -- methods -------------------------------------------------------------
     def _popup(self, title: str, body: str):
@@ -1154,6 +1207,39 @@ class Notifier:
             data["content"] = mention
         return data
 
+    def _ha_speak(self, title: str, body: str):
+        """Announce the alert aloud through Home Assistant TTS.
+
+        The title is what gets spoken (short, fleet-legible); the body only
+        feeds the message when it adds one line. HA 2026.12 moved tts.say to
+        tts.speak with the TTS source entity in entity_id and the speaker in
+        media_player_entity_id - the older form 400s.
+        """
+        base = str(self.s["ha_url"]).rstrip("/")
+        token = str(self.s["ha_token"]).strip()
+        if not token:
+            log.warning("ha_tts: no token configured")
+            return
+        say = title
+        first = (body or "").splitlines()[0] if body else ""
+        if first and len(first) < 120 and first.strip() != title:
+            say = f"{title}. {first}"
+        payload = json.dumps({
+            "entity_id": str(self.s["ha_tts_entity"]),
+            "media_player_entity_id": str(self.s["ha_speaker"]),
+            "message": say.replace("\\", " ").strip()[:300],
+        }).encode("utf-8")
+        req = urllib.request.Request(
+            f"{base}/api/services/tts/speak", data=payload,
+            headers={"Authorization": f"Bearer {token}",
+                     "Content-Type": "application/json",
+                     "User-Agent": APP_NAME})
+        try:
+            with urllib.request.urlopen(req, timeout=10) as r:
+                log.info("ha_tts spoken (%s)", r.status)
+        except Exception as e:
+            log.warning("ha_tts failed: %s", e)
+
     def _ntfy(self, title: str, body: str):
         topic = str(self.s["ntfy_topic"]).strip().lstrip("/")
         url = topic if topic.startswith("http") else f"https://ntfy.sh/{topic}"
@@ -1171,6 +1257,16 @@ class Notifier:
 # ---------------------------------------------------------------------------
 # Character row widget
 # ---------------------------------------------------------------------------
+
+def fmt_dmg(value: float) -> str:
+    """Damage as a human reads it: 950 / 12.4k / 1.28M."""
+    v = float(value or 0)
+    if v >= 1_000_000:
+        return f"{v / 1_000_000:.2f}M"
+    if v >= 1_000:
+        return f"{v / 1_000:.1f}k"
+    return f"{v:.0f}"
+
 
 class CharRow(QWidget):
     def __init__(self, main: "MainWindow", name: str):
@@ -1190,6 +1286,37 @@ class CharRow(QWidget):
         self.arm.setToolTip("Idle-alert status: armed = watching for a stop "
                             "in ore ticks; idle = ticks stopped (alert "
                             "sent); standby = no live ticks yet")
+        # Crit rate: critical successes / laser cycles, today, this pilot.
+        # Sits next to the armed chip because both answer "is the session
+        # actually working" - one for the hull, one for the crystals.
+        self.crit = QLabel("")
+        self.crit.setStyleSheet("color: #949ba4; font-size: 11px;")
+        self.crit.setToolTip("Today: critical mining successes / laser "
+                             "cycles, drone ticks excluded")
+        self.crit.setVisible(False)
+        # Fleet boost chip: the Orca's command bursts reaching the fleet.
+        # Green while bursts cycle, orange when the charges ran out - the
+        # pilot should re-run the burst.
+        self.boost = QLabel("")
+        self.boost.setObjectName("boostChip")
+        self.boost.setVisible(False)
+        # Residue: ore that left the asteroid and never reached the hold. Same
+        # source as the crit rate, so the row answers "what am I actually
+        # getting paid for" in two numbers instead of one.
+        self.waste = QLabel("")
+        self.waste.setStyleSheet("color: #949ba4; font-size: 11px;")
+        self.waste.setToolTip("Today: residue as a share of everything "
+                              "extracted (volume, not line count)")
+        self.waste.setVisible(False)
+        # Crystal state: the gamelog only ever reports a crystal BREAKING -
+        # there is no line for a reload (checked: no 'loaded', no 'activate'
+        # event, ever). So the only honest indicator is "N dead until you
+        # say otherwise": it appears on the break and clears on a click.
+        self.crystal = QLabel("")
+        self.crystal.setOpenExternalLinks(False)
+        self.crystal.setVisible(False)
+        self.crystal.linkActivated.connect(
+            lambda *_: self.main.clear_crystal(self.name))
         self.bump = QLabel('<a href="#" style="color:#f0b232;">⤴ resize</a>')
         self.bump.setToolTip("This hold ran past its configured capacity - "
                              "click to bump it to a larger ship size")
@@ -1202,6 +1329,40 @@ class CharRow(QWidget):
         self.bar.setRange(0, 1000)
         self.bar.setTextVisible(False)
         self.bar.setFixedHeight(8)
+        # Reset button, right of the fill bar. The engine can only detect a
+        # hold emptying when the pilot compresses or the client closes; ore
+        # traded to an Orca leaves no volume anywhere in the gamelog, so the
+        # one-click reset has to live next to the gauge it zeroes.
+        self.btn_reset = QPushButton("\u21ba")
+        self.btn_reset.setFixedSize(18, 18)
+        self.btn_reset.setFlat(True)
+        self.btn_reset.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_reset.setToolTip(
+            "Hold 0.8 s to reset (hold emptied) \u2014 zero this pilot's "
+            "estimated fill, without touching the others. A short click is "
+            "deliberately ignored: Qt replayed ghost presses on row "
+            "rebuilds.")
+        self.btn_reset.setStyleSheet(
+            "QPushButton { border: none; padding: 0; color: #949ba4; "
+            "font-size: 13px; background: transparent; } "
+            "QPushButton:hover { color: #ffffff; }")
+        # `pressed`, not `clicked`: Qt delivered a synthetic click on this
+        # button whenever the row was rebuilt (every few minutes, and once at
+        # startup), which silently zeroed the pilot's gauge. A press comes from
+        # the finger; a click can come from a rebuild.
+        # Long press, not a click. Qt replayed a press on this button every
+        # time the row was rebuilt -- about ten seconds after startup, then
+        # every few minutes -- and each replay zeroed the pilot's gauge. A
+        # synthetic press lasts microseconds; a finger lasts. Eight hundred
+        # milliseconds is the difference between the two.
+        # A REAL click between ghost clicks. Qt replays a synthetic press on
+        # every row rebuild (see the history above) -- but a synthetic press
+        # lasts microseconds while a human click is 80-200 ms. Measuring the
+        # press->release duration keeps the guard and drops the gesture tax:
+        # a normal click resets, a ghost does not.
+        self._pressed_at = 0.0
+        self.btn_reset.pressed.connect(self._reset_press)
+        self.btn_reset.released.connect(self._reset_release)
 
         top = QHBoxLayout()
         top.setContentsMargins(0, 0, 0, 0)
@@ -1209,6 +1370,10 @@ class CharRow(QWidget):
         top.addWidget(self.chip)
         top.addWidget(self.lbl)
         top.addWidget(self.arm)
+        top.addWidget(self.crit)
+        top.addWidget(self.waste)
+        top.addWidget(self.boost)
+        top.addWidget(self.crystal)
         top.addStretch(1)
         top.addWidget(self.bump)
         top.addWidget(self.amount)
@@ -1217,7 +1382,13 @@ class CharRow(QWidget):
         lay.setContentsMargins(10, 8, 10, 8)
         lay.setSpacing(4)
         lay.addLayout(top)
-        lay.addWidget(self.bar)
+        bar_row = QHBoxLayout()
+        bar_row.setContentsMargins(0, 0, 0, 0)
+        bar_row.setSpacing(4)
+        bar_row.addWidget(self.bar, 1)
+        bar_row.addWidget(self.btn_reset, 0)
+        lay.addLayout(bar_row)
+
         # Rock countdown: the row's answer to the tray gauge's inner ring.
         # Same blue, same anchor as the fill bar above it, opposite direction -
         # it starts full when the scan lands and drains back to the left edge.
@@ -1239,6 +1410,138 @@ class CharRow(QWidget):
         self.rock.setObjectName("rockLine")
         self.rock.setVisible(False)
         lay.addWidget(self.rock)
+        # Combat line: exists only while a fight happens (spec-wise the same
+        # as the rock line -- a feature that appears on use), because a quiet
+        # pilot should look quiet, not armed.
+        self.combat = QLabel("")
+        self.combat.setObjectName("combatLine")
+        self.combat.setWordWrap(True)
+        self.combat.setVisible(False)
+        lay.addWidget(self.combat)
+        # COMBAT-MODE widgets: a DPS bar (out) with a small incoming bar.
+        # Hidden unless the window's view_mode is "combat" - same row real
+        # estate, two different answers.
+        self.cb_bar = QProgressBar()
+        self.cb_bar.setRange(0, 1000)
+        self.cb_bar.setTextVisible(False)
+        self.cb_bar.setFixedHeight(10)
+        self.cb_bar.setStyleSheet(
+            "QProgressBar { background: #313338; border: none; "
+            "border-radius: 3px; } QProgressBar::chunk { background: "
+            "#f2757b; border-radius: 3px; }")
+        self.cb_bar.setVisible(False)
+        self.cb_in_bar = QProgressBar()
+        self.cb_in_bar.setRange(0, 1000)
+        self.cb_in_bar.setTextVisible(False)
+        self.cb_in_bar.setFixedHeight(5)
+        self.cb_in_bar.setStyleSheet(
+            "QProgressBar { background: #313338; border: none; "
+            "border-radius: 2px; } QProgressBar::chunk { background: "
+            "#f0b232; border-radius: 2px; }")
+        self.cb_in_bar.setVisible(False)
+        self.cb_label = QLabel("")
+        self.cb_label.setObjectName("combatLine")
+        self.cb_label.setWordWrap(True)
+        self.cb_label.setVisible(False)
+        lay.addWidget(self.cb_bar)
+        lay.addWidget(self.cb_in_bar)
+        lay.addWidget(self.cb_label)
+        # the window drives the mode switch; the row follows
+        self.combat_widgets = [self.cb_bar, self.cb_in_bar, self.cb_label]
+        self.mining_widgets = [self.bar, self.rockbar, self.rock, self.combat]
+
+    def _reset_press(self):
+        self._pressed_at = time.time()
+
+    def _reset_release(self):
+        held = time.time() - self._pressed_at if self._pressed_at else 0.0
+        self._pressed_at = 0.0
+        if held < 0.05:
+            # ghost press from a row rebuild, not a finger
+            return
+        self.main.reset_char(self.name)
+
+
+    def update_combat(self, dps_fn, top_fn, under_fire_fn):
+        """Read the engine's combat ring and show it -- or hide the line.
+
+        Everything is pulled through callables on purpose: the row must not
+        reach into time.time() itself, or tests of a frozen clock become
+        impossible. A pilot with no damage in the window stays silent.
+        """
+        dps_in = dps_fn("in", 60)
+        dps_out = dps_fn("out", 60)
+        if dps_in <= 0 and dps_out <= 0:
+            self.combat.setVisible(False)
+            return
+        who, amt = top_fn("in", 60)
+        # Fired-but-quiet outranks quiet-but-hit: the interesting question for
+        # a row is "is my pilot shooting or being shot", and NPC taps read
+        # smaller than the pilot's own guns.
+        parts = []
+        if dps_in > 0:
+            parts.append(f"← {dps_in:.0f} dps")
+        if dps_out > 0:
+            parts.append(f"→ {dps_out:.0f} dps")
+        line = " · ".join(parts)
+        if who and amt:
+            line += f" — top {who} ({amt:,})"
+        under = under_fire_fn()
+        self.combat.setText(line)
+        self.combat.setProperty("fired", "true" if under else "false")
+        self.combat.style().unpolish(self.combat)
+        self.combat.style().polish(self.combat)
+        self.combat.setToolTip(
+            "Damage over the last 60 s, from the gamelog's (combat) lines. "
+            "Arrow directions: ← incoming, → outgoing. Live only "
+            "while the fight is on the screen's side.")
+        self.combat.setVisible(True)
+
+    def mine_visible(self, visible: bool):
+        """Overwrite the mining widgets' visibility for combat mode."""
+        if visible:
+            return          # combat never re-enables them
+        for w in self.mining_widgets:
+            w.setVisible(False)
+
+    def set_mode(self, mode: str, fleet_dps: float = 0.0):
+        """Combat vs mining: each mode hides the other's widgets. The
+        miningwidgets' own setVisible calls (update_state / update_rock)
+        re-enable them when the data says so; the mode only sets the base.
+        """
+        combat = (mode == "combat")
+        for w in self.combat_widgets:
+            w.setVisible(False)
+        if combat:
+            self.cb_bar.setVisible(True)
+            self.cb_in_bar.setVisible(True)
+            self.btn_reset.setVisible(False)
+        else:
+            self.btn_reset.setVisible(True)
+
+    def update_boost(self, state: str, recipients: int):
+        """Fleet boost chip: green 'boosting N', orange 'charges out'."""
+        if state == "boosting":
+            self.boost.setText(f"⚡ {recipients}")
+            self.boost.setStyleSheet(
+                "background: #1e3a2a; color: #23a55a; border-radius: 4px; "
+                "padding: 1px 6px; font-size: 11px; font-weight: 700;")
+            self.boost.setToolTip(
+                f"Fleet boost live: this burst reached {recipients} "
+                "fleet member(s) (incl. the booster). Green = the Orca's "
+                "command bursts are cycling normally.")
+            self.boost.setVisible(True)
+        elif state == "expired":
+            self.boost.setText("⚡ out")
+            self.boost.setStyleSheet(
+                "background: #3d3220; color: #f0b232; border-radius: 4px; "
+                "padding: 1px 6px; font-size: 11px; font-weight: 700;")
+            self.boost.setToolTip(
+                "Fleet boost DOWN: the command burst ran out of charges "
+                "and has not re-applied. Reload/re-run the burst.")
+            self.boost.setVisible(True)
+        else:
+            self.boost.setVisible(False)
 
     ROCK_WARN_S = 60.0    # soft alert threshold (spec D6)
     ROCK_CRIT_S = 20.0
@@ -1292,7 +1595,9 @@ class CharRow(QWidget):
     }
 
     def update_state(self, est: float, cap: float, eta_s: float | None = None,
-                     arm_state: str | None = None):
+                     arm_state: str | None = None,
+                     crit: dict | None = None,
+                     crystal: dict | None = None):
         pct = 100.0 * est / cap if cap else 0.0
         col = fill_color(pct)
         self.dot.setStyleSheet(f"color: {col}; font-size: 14px;")
@@ -1306,9 +1611,44 @@ class CharRow(QWidget):
             self.arm.setVisible(True)
         else:
             self.arm.setVisible(False)
-        txt = f"~{est:,.0f} / {cap:,.0f} m³"
+        if crit and crit.get("cycles"):
+            self.crit.setText(f"✦{crit['rate']:.1f}%")
+            self.crit.setToolTip(
+                f"{crit['crits']} critical successes / {crit['cycles']} "
+                f"laser cycles ({crit['day']})\n"
+                f"{crit['drones']} drone ticks excluded")
+            self.crit.setVisible(True)
+        else:
+            self.crit.setVisible(False)
+        if crit and crit.get("res_ticks"):
+            self.waste.setText(f"🪨{crit['waste']:.1f}%")
+            self.waste.setToolTip(
+                f"Residue today: {crit['res_ticks']} ticks, "
+                f"{crit['res_units']:,} units lost\n"
+                f"{crit['waste']:.1f}% of everything extracted\n"
+                f"lasers alone: {crit['waste_laser']:.1f}%")
+            self.waste.setVisible(True)
+        else:
+            self.waste.setVisible(False)
+        if crystal and crystal.get("n"):
+            n = crystal["n"]
+            self.crystal.setText(
+                f'<a href="#" style="color: #f0b232; '
+                f'text-decoration: none;">💎 {n} dead</a>')
+            self.crystal.setToolTip(
+                f"{n} crystal(s) destroyed since you last cleared this\n"
+                f"last: {crystal.get('ts','')} - {crystal.get('crystal','')}\n"
+                "Click to clear (reload done)")
+            self.crystal.setVisible(True)
+        else:
+            self.crystal.setVisible(False)
+        # The volume is shown as the number it is. The tilde marked it as an
+        # estimate, but every number in this window is one: the anchor is
+        # always a measurement, and the ore since is counted from the log. A
+        # tilde on one of them and not the others read as doubt, not honesty.
+        txt = f"{est:,.0f}/{cap:,.0f} m³"
         if eta_s is not None:
-            txt += f"  ·  ⏳ {fmt_eta(eta_s)}"
+            txt += f" · {fmt_eta(eta_s)}"
         self.amount.setText(txt)
         # nudge: show "resize" only while the hold is over capacity BUT still
         # within the ship class's max-skill size - past that it's estimate
@@ -1324,6 +1664,7 @@ class CharRow(QWidget):
         m.addAction("Reset (hold emptied)", lambda: self.main.reset_char(self.name))
         m.addAction("Set current m³…", lambda: self.main.calibrate_char(self.name))
         m.addAction("Set capacity…", lambda: self.main.capacity_char(self.name))
+        m.addAction("Set ship…", lambda: self.main.ship_char(self.name))
         m.addSeparator()
         m.addAction("Paste survey scan…",
                     lambda: ScanPasteDialog(self.main, self.name).exec())
@@ -1534,9 +1875,10 @@ class LedgerDialog(DarkDialog):
         self.day_combo.currentTextChanged.connect(lambda *_: self.populate())
 
         self.tree = QTreeWidget()
-        self.tree.setColumnCount(4)
+        self.tree.setColumnCount(6)
         self.tree.setHeaderLabels(["Character / Ore", "Units", "m³",
-                                   "ISK (compressed, Jita buy)"])
+                                   "ISK (compressed, Jita buy)",
+                                   "m³+u/h while mining", "ISK/h while mining"])
         self.tree.setRootIsDecorated(True)
 
         self.status = QLabel("")
@@ -1602,7 +1944,8 @@ class LedgerDialog(DarkDialog):
         self.act_tree = QTreeWidget()
         self.act_tree.setColumnCount(6)
         self.act_tree.setHeaderLabels(
-            ["Character"] + [lbl for _, lbl, _ in ACTIVITY_STATES] + ["Total"])
+            ["Character"] + [lbl for _, lbl, _ in ACTIVITY_STATES]
+            + ["Total", "Rate while mining", "Mined (day)"])
         self.act_tree.setRootIsDecorated(False)
         aclay.addWidget(self.act_tree, 1)
 
@@ -1629,11 +1972,70 @@ class LedgerDialog(DarkDialog):
         act_note.setStyleSheet("color: #949ba4;")
         aclay.addWidget(act_note)
 
+        # Crit & waste tab: the only numbers in this dialog that are NOT
+        # banked in ledger.json - they are recomputed from that day's logs,
+        # so they only exist for as long as the files do.
+        cw_tab = QWidget()
+        cl = QVBoxLayout(cw_tab)
+        crow = QHBoxLayout()
+        crow.addWidget(QLabel("Day (EVE/UTC):"))
+        self.cw_day = QComboBox()
+        for d in sorted(main.engine.ledger["days"], reverse=True):
+            self.cw_day.addItem(d)
+        crow.addWidget(self.cw_day, 1)
+        cl.addLayout(crow)
+        self.cw_tree = QTreeWidget()
+        self.cw_tree.setColumnCount(6)
+        self.cw_tree.setHeaderLabels(["Character", "Laser cycles", "Crits",
+                                      "Crit %", "Residue units", "Waste %"])
+        self.cw_tree.setRootIsDecorated(False)
+        cl.addWidget(self.cw_tree, 1)
+        cw_note = QLabel(
+            "Recomputed from the gamelogs of that day, so these columns "
+            "disappear once the log files age out. Drone ticks are excluded "
+            "from the crit rate; waste is residue as a share of everything "
+            "extracted (volume).")
+        cw_note.setWordWrap(True)
+        cw_note.setStyleSheet("color: #949ba4;")
+        cl.addWidget(cw_note)
+        self.cw_day.currentTextChanged.connect(
+            lambda *_: self.populate_crit_waste())
+
+
+        # Combat tab: damage dealt and taken, per day, per module. The same
+        # shape as the ore tab above, because it answers the same question --
+        # how much did my gear produce today -- for a different kind of work.
+        cb_tab = QWidget()
+        cblay = QVBoxLayout(cb_tab)
+        cbrow = QHBoxLayout()
+        cbrow.addWidget(QLabel("Day (EVE/UTC):"))
+        self.cb_day = QComboBox()
+        for d in sorted(main.engine.ledger.get("combat", {}), reverse=True):
+            self.cb_day.addItem(d)
+        cbrow.addWidget(self.cb_day, 1)
+        cblay.addLayout(cbrow)
+        self.cb_tree = QTreeWidget()
+        self.cb_tree.setColumnCount(5)
+        self.cb_tree.setHeaderLabels(["Pilot / Module", "Shots", "Damage",
+                                      "Average", "Best"])
+        self.cb_tree.setRootIsDecorated(True)
+        cblay.addWidget(self.cb_tree, 1)
+        cb_note = QLabel(
+            "Counted from every (combat) line the client writes: a shot that "
+            "missed is a shot that was fired. 'In' is what hit you, keyed by "
+            "the attacker or the module that caused it.")
+        cb_note.setWordWrap(True)
+        cb_note.setStyleSheet("color: #949ba4;")
+        cblay.addWidget(cb_note)
+        self.cb_day.currentTextChanged.connect(lambda *_: self.populate_combat())
+
         from PySide6.QtWidgets import QTabWidget
         tabs = QTabWidget()
         tabs.addTab(day_tab, "Day detail")
         tabs.addTab(trend_tab, "Trend")
         tabs.addTab(act_tab, "Activity")
+        tabs.addTab(cw_tab, "Crit & waste")
+        tabs.addTab(cb_tab, "Combat")
 
         lay = QVBoxLayout(self)
         lay.addWidget(tabs, 1)
@@ -1650,6 +2052,7 @@ class LedgerDialog(DarkDialog):
         # appears anywhere in the ledger, not just today's. Fetch whatever's
         # missing from the cache so backfill can value all of them.
         self.frozen = main.engine.ledger.get("prices", {})
+        self.populate_crit_waste()
         if main.settings["ledger_fetch_prices"]:
             all_ores = {o for day in main.engine.ledger["days"].values()
                         for chars in day.values() for o in chars}
@@ -1833,8 +2236,28 @@ class LedgerDialog(DarkDialog):
         def fmt_isk(v):
             return f"{v:,.0f}" if v is not None else "-"
 
+        # Mined-hours for the day: the activity ledger's "mining" bucket is
+        # wall-clock spent in the mining state, which is exactly the
+        # denominator a rate over this day's totals needs. A pilot with no
+        # activity entry gets no rate rather than a divide-by-guess.
+        act_day = self.main.engine.ledger.get("activity", {}).get(day, {})
+
+        def mined_hours(char):
+            return float(act_day.get(char, {}).get("mining", 0.0)) / 3600.0
+
+        def rate_cell(units, m3, hours):
+            if hours <= 0:
+                return "-"
+            return f"{(m3 / hours):,.0f} m³/h · {(units / hours):,.0f} u/h"
+
+        def isk_rate(isk_v, hours):
+            if hours <= 0 or isk_v is None:
+                return "-"
+            return f"{isk_v / hours:,.0f}"
+
         g_units = g_m3 = 0
         g_isk, g_isk_partial = 0.0, False
+        g_seconds = 0.0
         for char in sorted(data, key=lambda c: c.lower()):
             ores_d = data[char]
             c_units = sum(ores_d.values())
@@ -1843,34 +2266,41 @@ class LedgerDialog(DarkDialog):
             vals = [isk(o, q) for o, q in ores_d.items()]
             c_isk = sum(v for v in vals if v is not None)
             partial = any(v is None for v in vals)
+            hours = mined_hours(char)
+            g_seconds += hours * 3600.0
+            c_isk_show = (c_isk if not partial or c_isk else None)
             parent = QTreeWidgetItem(
                 [self.main.disp(char), f"{c_units:,}", f"{c_m3:,.0f}",
-                 fmt_isk(c_isk if not partial or c_isk else None)
-                 + (" (partial)" if partial and c_isk else "")])
+                 fmt_isk(c_isk_show) + (" (partial)" if partial and c_isk else ""),
+                 rate_cell(c_units, c_m3, hours),
+                 isk_rate(c_isk_show, hours)])
             f = bold_font(parent.font(0))
-            for col in range(4):
+            for col in range(6):
                 parent.setFont(col, f)
             for ore in sorted(ores_d):
                 q = ores_d[ore]
                 m3 = (table.unit_volume(ore) or 0) * q
                 parent.addChild(QTreeWidgetItem(
                     ["    " + ore, f"{q:,}", f"{m3:,.0f}",
-                     fmt_isk(isk(ore, q))]))
+                     fmt_isk(isk(ore, q)), "-", "-"]))
             self.tree.addTopLevelItem(parent)
             parent.setExpanded(True)
             g_units += c_units
             g_m3 += c_m3
             g_isk += c_isk
             g_isk_partial = g_isk_partial or partial
+        g_hours = g_seconds / 3600.0
         total = QTreeWidgetItem(
             ["TOTAL", f"{g_units:,}", f"{g_m3:,.0f}",
              (f"{g_isk:,.0f}" + (" (partial)" if g_isk_partial else ""))
+             if g_isk else "-",
+             rate_cell(g_units, g_m3, g_hours), isk_rate(g_isk, g_hours)
              if g_isk else "-"])
         f = bold_font(total.font(0))
-        for col in range(4):
+        for col in range(6):
             total.setFont(col, f)
         self.tree.addTopLevelItem(total)
-        for col in range(4):
+        for col in range(6):
             self.tree.resizeColumnToContents(col)
         if not data:
             self.status.setText("No mining recorded for this day yet."
@@ -1883,6 +2313,62 @@ class LedgerDialog(DarkDialog):
         elif not self.main.prices.error:
             self.status.setText("")
 
+    def populate_crit_waste(self):
+        """Per-pilot crit rate and residue for the day picked above."""
+        from PySide6.QtWidgets import QTreeWidgetItem
+        self.cw_tree.clear()
+        day = self.cw_day.currentText()
+        if not day:
+            return
+        names = sorted(self.main.engine.ledger["days"].get(day, {}))
+        if not names:
+            names = sorted(self.main.engine.chars)
+        for name in names:
+            d = self.main.crit_counter.scan_day(self.main._log_id(name), day)
+            if not d["cycles"] and not d["res_units"]:
+                continue
+            self.cw_tree.addTopLevelItem(QTreeWidgetItem([
+                self.main.disp(name),
+                f"{d['cycles']:,}",
+                f"{d['crits']:,}",
+                f"{d['rate']:.2f} %" if d["cycles"] else "\u2014",
+                f"{d['res_units']:,}",
+                f"{d['waste']:.1f} %" if d["res_units"] else "\u2014",
+            ]))
+
+
+    def populate_combat(self):
+        from PySide6.QtWidgets import QTreeWidgetItem
+        self.cb_tree.clear()
+        day = self.cb_day.currentText()
+        data = self.main.engine.ledger.get("combat", {}).get(day, {})
+        for char in sorted(data, key=lambda c: c.lower()):
+            sides = data[char]
+            dealt = sum(s["dmg"] for s in (sides.get("out") or {}).values())
+            taken = sum(s["dmg"] for s in (sides.get("in") or {}).values())
+            head = QTreeWidgetItem(
+                [self.main.disp(char), "", f"{dealt:,} dealt / {taken:,} taken",
+                 "", ""])
+            head.setFont(0, bold_font(head.font(0)))
+            self.cb_tree.addTopLevelItem(head)
+            for side, label in (("out", "Dealt"), ("in", "Taken")):
+                items = sorted((sides.get(side) or {}).items(),
+                               key=lambda kv: -kv[1]["dmg"])
+                if not items:
+                    continue
+                group = QTreeWidgetItem(
+                    [label, str(sum(s["n"] for _, s in items)),
+                     f"{sum(s['dmg'] for _, s in items):,}", "", ""])
+                head.addChild(group)
+                for name, slot in items:
+                    n = max(slot["n"], 1)
+                    group.addChild(QTreeWidgetItem(
+                        [name, str(slot["n"]), f"{slot['dmg']:,}",
+                         f"{slot['dmg'] // n:,}", f"{slot['best']:,}"]))
+            head.setExpanded(True)
+        for col in range(5):
+            self.cb_tree.resizeColumnToContents(col)
+
     def populate_activity(self):
         from PySide6.QtWidgets import QTreeWidgetItem
         self.act_tree.clear()
@@ -1890,6 +2376,12 @@ class LedgerDialog(DarkDialog):
         data = self.main.engine.ledger.get("activity", {}).get(day, {})
         keys = [k for k, _, _ in ACTIVITY_STATES]
         totals = {k: 0.0 for k in keys}
+        # Rate while mining: m³/h at which each pilot actually mined today.
+        # Numerator = the day's mined m³ from the ore ledger; denominator =
+        # this activity row's own mining bucket. No mining time -> no rate
+        # rather than a divide-by-guess.
+        table = self.main.engine.table
+        day_ores = self.main.engine.ledger["days"].get(day, {})
         for char in sorted(data, key=lambda c: c.lower()):
             st = data[char]
             row_total = 0.0
@@ -1900,18 +2392,28 @@ class LedgerDialog(DarkDialog):
                 totals[k] += v
                 cells.append(fmt_dur(v) if v else "-")
             cells.append(fmt_dur(row_total))
+            hours = float(st.get("mining", 0.0)) / 3600.0
+            ores_d = day_ores.get(char, {})
+            m3 = sum((table.unit_volume(o) or 0) * q for o, q in ores_d.items())
+            cells.append(f"{(m3 / hours):,.0f} m³/h" if hours > 0 else "-")
+            cells.append(f"{m3:,.0f} m³" if m3 else "-")
             item = QTreeWidgetItem(cells)
             item.setFont(0, bold_font(item.font(0)))
             self.act_tree.addTopLevelItem(item)
         grand = sum(totals.values())
+        hours_g = sum(float(data.get(c, {}).get("mining", 0.0)) for c in data) / 3600.0
+        m3_g = sum((table.unit_volume(o) or 0) * q
+                   for ores_d in day_ores.values() for o, q in ores_d.items())
         tot = QTreeWidgetItem(
             ["TOTAL"] + [fmt_dur(totals[k]) if totals[k] else "-" for k in keys]
-            + [fmt_dur(grand) if grand else "-"])
+            + [fmt_dur(grand) if grand else "-",
+               f"{(m3_g / hours_g):,.0f} m³/h" if hours_g > 0 else "-",
+               f"{m3_g:,.0f} m³" if m3_g else "-"])
         f = bold_font(tot.font(0))
-        for col in range(6):
+        for col in range(8):
             tot.setFont(col, f)
         self.act_tree.addTopLevelItem(tot)
-        for col in range(6):
+        for col in range(8):
             self.act_tree.resizeColumnToContents(col)
 
     def update_activity_chart(self):
@@ -1954,24 +2456,55 @@ class LedgerDialog(DarkDialog):
 # Settings dialog
 # ---------------------------------------------------------------------------
 
-# (ship, base ore hold m3, ore hold at relevant skill V, bonus skill)
-# Sources: EVE University wiki, July 2026. Retriever/Mackinaw holds grow
-# +5%/level of Mining Barge; Porpoise/Orca +5%/level of Industrial Command
-# Ships; Rorqual +5%/level of Capital Industrial Ships. Others are fixed.
+# (ship, base ore hold m3, bonus skills as (name, % per level))
+#
+# The numbers are the game's own, read from generalMiningHoldCapacity and the
+# per-ship bonus attributes in the static data export -- not from a wiki
+# table. That distinction matters: a wiki row said the Mackinaw held 28,000
+# and ignored the Exhumers half of its bonus, so the app showed 35,000 while
+# the ship in space held 42,525.
+#
+# The hold is base * (1 + sum(rate * level)): retriever +5%/Mining Barge;
+# Mackinaw +5%/Mining Barge AND +2.5%/Exhumers; Porpoise/Orca +5%/Industrial
+# Command Ships; Rorqual has no bonus at all (its 300,000 is flat).
 SHIP_ORE_HOLDS = [
-    ("Venture",   5000,   5000,  ""),
-    ("Covetor",   9000,   9000,  ""),
-    ("Hulk",      11500,  11500, ""),
-    ("Prospect",  12500,  12500, ""),
-    ("Procurer",  16000,  16000, ""),
-    ("Skiff",     18500,  18500, ""),
-    ("Endurance", 19000,  19000, ""),
-    ("Retriever", 27500,  34375, "Mining Barge V"),
-    ("Mackinaw",  28000,  35000, "Mining Barge V"),
-    ("Porpoise",  50000,  62500, "Industrial Command Ships V"),
-    ("Orca",      150000, 187500, "Industrial Command Ships V"),
-    ("Rorqual",   300000, 375000, "Capital Industrial Ships V"),
+    ("Venture",   5000,   []),
+    ("Covetor",   9000,   []),
+    ("Hulk",      11500,  []),
+    ("Prospect",  12500,  []),
+    ("Procurer",  16000,  []),
+    ("Skiff",     18500,  []),
+    ("Endurance", 19000,  []),
+    ("Retriever", 27500,  [("Mining Barge", 5.0)]),
+    ("Mackinaw",  31500,  [("Mining Barge", 5.0), ("Exhumers", 2.5)]),
+    ("Porpoise",  50000,  [("Industrial Command Ships", 5.0)]),
+    ("Orca",      150000, [("Industrial Command Ships", 5.0)]),
+    ("Rorqual",   300000, []),
 ]
+
+
+def ship_hold(base: float, bonus: list, levels: dict | None = None) -> float:
+    """The ore hold at the given skill levels (default: every skill at V).
+
+    One function so the settings table, the profile binding and the nudge
+    all agree on what "max skill" means -- the old hard-coded second column
+    is what let the Mackinaw drift.
+    """
+    mult = 1.0
+    for name, rate in bonus:
+        level = 5 if not levels else int(levels.get(name, 5))
+        mult += rate * level / 100.0
+    return base * mult
+
+
+def ship_hold_at_v(base: float, bonus: list) -> float:
+    return ship_hold(base, bonus, None)
+
+
+def ship_skill_label(bonus: list) -> str:
+    """'Mining Barge V + Exhumers V' for the tooltip; '' when the hold is fixed."""
+    return " + ".join(f"{n} V" for n, _ in bonus)
+
 
 
 def ship_max_hold(capacity: float) -> float:
@@ -1979,7 +2512,7 @@ def ship_max_hold(capacity: float) -> float:
     likely belongs to: the smallest max-skill (level-V) value >= capacity.
     Used to bound the 'resize' nudge - a hold over its own ship's max is
     estimate drift, not a too-small capacity, so we stop nudging there."""
-    at_vs = sorted(v for _, _, v, _ in SHIP_ORE_HOLDS)
+    at_vs = sorted(ship_hold_at_v(base, bonus) for _, base, bonus in SHIP_ORE_HOLDS)
     return next((a for a in at_vs if a >= capacity - 1), at_vs[-1])
 
 
@@ -1996,10 +2529,12 @@ class OreHoldInfoDialog(DarkDialog):
         self.tree.setHeaderLabels(["Ship", "Base m³", "Max-skill m³"])
         self.tree.setRootIsDecorated(False)
         orca_item = None
-        for ship, base, at_v, skill in SHIP_ORE_HOLDS:
-            it = QTreeWidgetItem([ship, f"{base:,}", f"{at_v:,}"])
-            if skill:
-                it.setToolTip(2, f"with {skill}")
+        for ship, base, bonus in SHIP_ORE_HOLDS:
+            at_v = ship_hold_at_v(base, bonus)
+            it = QTreeWidgetItem([ship, f"{base:,}", f"{at_v:,.0f}"])
+            label = ship_skill_label(bonus)
+            if label:
+                it.setToolTip(2, f"with {label}")
             self.tree.addTopLevelItem(it)
             if ship == "Orca":
                 orca_item = it
@@ -2272,11 +2807,48 @@ class SettingsDialog(DarkDialog):
         self.mention_id = QLineEdit(str(settings["discord_mention_id"]))
         self.mention_id.setPlaceholderText(
             "user ID (Developer Mode > Copy User ID), @here, or <@&roleID>")
+        self.m_ha = QCheckBox("Home Assistant announcement (spoken on a speaker)")
+        self.m_ha.setChecked(bool(settings["notify_ha"]))
+        self.ha_url = QLineEdit(str(settings["ha_url"]))
+        self.ha_url.setPlaceholderText("http://homeassistant.local:8123")
+        self.ha_token = QLineEdit(str(settings["ha_token"]))
+        self.ha_token.setEchoMode(QLineEdit.Password)
+        self.ha_token.setPlaceholderText("long-lived access token (hidden)")
+        self.ha_tts = QLineEdit(str(settings["ha_tts_entity"]))
+        self.ha_speaker = QLineEdit(str(settings["ha_speaker"]))
         self.m_ntfy = QCheckBox("Phone push via ntfy.sh (free app, no account)")
         self.m_ntfy.setChecked(bool(settings["notify_ntfy"]))
+        self.m_ha.setChecked(bool(settings["notify_ha"]))
+        self.ha_url.setText(str(settings["ha_url"]))
+        self.ha_token.setText(str(settings["ha_token"]))
+        self.ha_tts.setText(str(settings["ha_tts_entity"]))
+        self.ha_speaker.setText(str(settings["ha_speaker"]))
+
         self.ntfy_topic = QLineEdit(str(settings["ntfy_topic"]))
         self.ntfy_topic.setPlaceholderText("your-secret-topic-name")
         self.test_btn = QPushButton("Send test alert")
+
+        # MQTT: the same idea as ntfy, but for a screen instead of a phone.
+        # Empty host disables it, so an untouched profile keeps the watcher
+        # entirely local.
+        self.mqtt_host = QLineEdit(str(settings["mqtt_host"]))
+        self.mqtt_host.setPlaceholderText("broker.example (empty = off)")
+        self.mqtt_port = QSpinBox()
+        self.mqtt_port.setRange(1, 65535)
+        self.mqtt_port.setValue(int(settings["mqtt_port"] or 1883))
+        self.mqtt_user = QLineEdit(str(settings["mqtt_user"]))
+        self.mqtt_pass = QLineEdit(str(settings["mqtt_pass"]))
+        self.mqtt_pass.setEchoMode(QLineEdit.Password)
+        self.mqtt_prefix = QLineEdit(str(settings["mqtt_prefix"]))
+        self.mqtt_prefix.setPlaceholderText("eve/hold")
+        self.mqtt_test = QPushButton("Publish a test now")
+        self.mqtt_test.clicked.connect(self._mqtt_test_clicked)
+        self.mqtt_note = QLabel(
+            "Publishes the fullest hold (fill %, volume, pilot, time to full) "
+            "and listens for a reset from the screen. Announced to Home "
+            "Assistant, so an EspControl panel finds the entities by itself.")
+        self.mqtt_note.setWordWrap(True)
+        self.mqtt_note.setStyleSheet("color: #949ba4;")
 
         # downtime auto-close
         self.dt_close = QCheckBox("Force-close all EVE clients before daily "
@@ -2367,8 +2939,22 @@ class SettingsDialog(DarkDialog):
         af.addRow("Discord ping:", self.mention)
         af.addRow("Ping target:", self.mention_id)
         af.addRow(self.m_ntfy)
+        af.addRow(self.m_ha)
+        af.addRow("HA URL", self.ha_url)
+        af.addRow("HA token", self.ha_token)
+        af.addRow("HA TTS source", self.ha_tts)
+        af.addRow("HA speaker", self.ha_speaker)
         af.addRow("ntfy topic:", self.ntfy_topic)
         af.addRow(self.test_btn)
+
+        af.addRow(QLabel("<b>MQTT (small screen)</b>"))
+        af.addRow("Broker:", self.mqtt_host)
+        af.addRow("Port:", self.mqtt_port)
+        af.addRow("User:", self.mqtt_user)
+        af.addRow("Password:", self.mqtt_pass)
+        af.addRow("Topic prefix:", self.mqtt_prefix)
+        af.addRow(self.mqtt_test)
+        af.addRow(self.mqtt_note)
         tabs.addTab(al, "Alerts")
 
         dt = QWidget()
@@ -2406,7 +2992,7 @@ class SettingsDialog(DarkDialog):
         root.addWidget(tabs)
         root.addWidget(bb)
         root.addWidget(notice)
-        self.setMinimumWidth(520)
+        self.setMinimumWidth(550)
 
     def show_hold_sizes(self):
         dlg = OreHoldInfoDialog(self)
@@ -2419,6 +3005,38 @@ class SettingsDialog(DarkDialog):
         if d:
             self.log_dir.setText(d)
 
+    def _mqtt_test_clicked(self):
+        """Publish one discovery + state message with the values in the form.
+
+        Uses the dialog's own fields, not the saved settings: the point of a
+        test button is to check what you just typed, before saving it.
+        """
+        try:
+            import mqtt_bridge
+
+            cfg = {
+                "host": self.mqtt_host.text().strip(),
+                "port": int(self.mqtt_port.value()),
+                "username": self.mqtt_user.text().strip(),
+                "password": self.mqtt_pass.text(),
+                "prefix": self.mqtt_prefix.text().strip() or "eve/hold",
+            }
+            if not cfg["host"]:
+                self.mqtt_note.setText("No broker set: nothing to test.")
+                return
+            ok, err = mqtt_bridge.publish_discovery(cfg)
+            if not ok:
+                self.mqtt_note.setText(f"Discovery failed: {err}")
+                return
+            ok, err = mqtt_bridge.publish_hold(cfg, {
+                "pct": "42", "m3": "18060", "cap": "43000",
+                "pilot": "test", "eta": "7"})
+            self.mqtt_note.setText(
+                "Published a test (42 %) — check the screen or your MQTT client."
+                if ok else f"Publish failed: {err}")
+        except Exception as exc:                  # noqa: BLE001
+            self.mqtt_note.setText(f"MQTT test error: {exc}")
+
     def apply(self):
         self.s["log_dir"] = self.log_dir.text()
         self.s["threshold_pct"] = self.threshold.value()
@@ -2430,6 +3048,7 @@ class SettingsDialog(DarkDialog):
         self.s["combat_alert_enabled"] = self.combat_on.isChecked()
         self.s["combat_alert_cooldown_s"] = self.combat_cd.value()
         self.s["drone_alert_enabled"] = self.drone_on.isChecked()
+        self.s["boost_alert_enabled"] = self.boost_on.isChecked()
         self.s["close_before_downtime"] = self.dt_close.isChecked()
         self.s["close_minutes_before"] = self.dt_lead.value()
         self.s["notify_popup"] = self.m_popup.isChecked()
@@ -2440,7 +3059,18 @@ class SettingsDialog(DarkDialog):
         self.s["discord_mention"] = self.mention.currentData()
         self.s["discord_mention_id"] = self.mention_id.text().strip()
         self.s["notify_ntfy"] = self.m_ntfy.isChecked()
+        self.s["notify_ha"] = self.m_ha.isChecked()
+        self.s["ha_url"] = self.ha_url.text().strip()
+        self.s["ha_token"] = self.ha_token.text().strip()
+        self.s["ha_tts_entity"] = self.ha_tts.text().strip()
+        self.s["ha_speaker"] = self.ha_speaker.text().strip()
+
         self.s["ntfy_topic"] = self.ntfy_topic.text().strip()
+        self.s["mqtt_host"] = self.mqtt_host.text().strip()
+        self.s["mqtt_port"] = int(self.mqtt_port.value())
+        self.s["mqtt_user"] = self.mqtt_user.text().strip()
+        self.s["mqtt_pass"] = self.mqtt_pass.text()
+        self.s["mqtt_prefix"] = self.mqtt_prefix.text().strip() or "eve/hold"
         self.s["always_on_top"] = self.ontop.isChecked()
         self.s["privacy_mode"] = self.privacy.isChecked()
         self.s["compressed_leaves_hold"] = self.comp_out.isChecked()
@@ -2500,6 +3130,34 @@ class MainWindow(QMainWindow):
             sde_paths=sde_catalog_paths(),
         )
         self.engine.drone_enabled = bool(self.settings["drone_alert_enabled"])
+        self.engine.sink_pilot = str(self.settings.data.get("sink_pilot") or "")
+        # Optional wire to a collector: settings.json gets
+        #   "forward_url": "http://<host>:6083/api/gamelog"
+        #   "forward_token": ""            (only if the collector asks for one)
+        # Absent or empty means the watcher stays entirely local, which is its
+        # default and its promise in the README.
+        self.forwarder = None
+        forward_url = str(self.settings.data.get("forward_url") or "").strip()
+        if forward_url:
+            from forward import Forwarder
+
+            self.forwarder = Forwarder(
+                forward_url, str(self.settings.data.get("forward_token") or "") or None
+            ).start()
+            self.engine.forwarder = self.forwarder
+
+        # MQTT bridge: publish the hold fill, listen for a reset from the screen.
+        self.mqtt_cfg = None
+        self.mqtt_reset = None
+        self._mqtt_roster = ()
+        self._mqtt_rates = {}
+        self._started_at = time.time()
+        self._mqtt_timer = QTimer(self)
+        self._mqtt_timer.timeout.connect(self._mqtt_publish)
+        self.start_mqtt_bridge()
+        # Crit rate per pilot, from a second cursor over the same logs (the
+        # engine only keeps one global crit counter, all pilots mixed).
+        self.crit_counter = CritCounter(watch_dir)
         self.prices = PriceService()
         self.clients = ClientWatcher(self.settings["eve_process_names"])
         # character -> scan_ts already warned about; re-arms on re-anchor
@@ -2547,6 +3205,17 @@ class MainWindow(QMainWindow):
         b_cfg = QPushButton("⚙")
         b_cfg.setFixedWidth(34)
         b_cfg.clicked.connect(self.open_settings)
+        # Mode switch: the same rows become a combat monitor when the fleet
+        # is shooting (FOB runs) and a hold monitor when it's mining. One
+        # keystroke on the header - the fleet flips from DPS to cargo.
+        self.mode_btn = QPushButton("⚔ Combat")   # shown: current OTHER mode
+        self.mode_btn.setToolTip(
+            "Switch between the mining view (holds, rates, compression) and "
+            "the combat view (fleet DPS, targets, incoming). The underlying "
+            "engine is unchanged - both read the same gamelog.")
+        self.mode_btn.clicked.connect(self.toggle_mode)
+        self.mode_btn.setFixedHeight(24)
+        hdr.addWidget(self.mode_btn)
         hdr.addWidget(b_ledger)
         hdr.addWidget(b_reset)
         hdr.addWidget(b_cfg)
@@ -2556,6 +3225,40 @@ class MainWindow(QMainWindow):
         self.status.setObjectName("amount")
         self.status.setWordWrap(True)
         v.addWidget(self.status)
+
+        # Fleet combat strip: one line for the whole window, quiet when the
+        # fleet is quiet. Mirrors the header's role -- a summary, not data --
+        # but for "are we in a fight" instead of "are the holds filling".
+        self.combat_strip = QLabel("")
+        self.combat_strip.setObjectName("combatLine")
+        self.combat_strip.setWordWrap(True)
+        self.combat_strip.setVisible(False)
+        v.addWidget(self.combat_strip)
+
+        # Hauler (Orca) sink row: the fleet holds drain INTO this one, so it
+        # is the real bottleneck of a mining session - and the gamelog can
+        # never observe it (no transfer lines exist). Tracked as the residual
+        # of miner resets, cleared by its own button at unload time.
+        sink = QFrame()
+        sink.setObjectName("row")
+        slay = QVBoxLayout(sink)
+        slay.setContentsMargins(0, 0, 0, 0)
+        self.sink_row = CharRow(self, sink_label(self.settings))
+        self.sink_row.dot.setVisible(False)   # no client behind this row
+        # the reset button here means "the hauler unloaded", not "reset me"
+        self.sink_row.btn_reset.setToolTip(
+            "The hauler unloaded in a station: zero the accumulated "
+            "transfers. The miners' own resets feed this row.")
+        self.sink_row.amount.setToolTip(
+            "Sum of every miner hold reset since the last hauler unload. "
+            "The gamelog has no transfer lines, so this is the residual "
+            "of the pilots' resets - the Orca cannot observe its own hold.")
+        slay.addWidget(self.sink_row)
+        self.sink_frame = sink
+        self.sink_row.update_state(0.0, float(
+            self.settings.data.get("sink_capacity_m3") or ORCA_SINK_M3), None)
+        self.sink_frame.setVisible(False)   # quiet until the first transfer
+        v.addWidget(sink)
 
         self.rows_box = QVBoxLayout()
         self.rows_box.setSpacing(6)
@@ -2570,6 +3273,8 @@ class MainWindow(QMainWindow):
 
         self.setCentralWidget(central)
         self.rows: dict[str, tuple[QWidget, CharRow]] = {}
+        self.view_mode = "mining"     # "mining" | "combat"
+
         # refresh throttling / repaint caches: the poll tick runs every
         # poll_seconds for alerting, but the (much heavier) visual refresh is
         # rate-limited and only repaints tray/rows when values actually change
@@ -2610,7 +3315,11 @@ class MainWindow(QMainWindow):
             self._last_update_check = time.time()
         self._last_alert_ts = 0.0     # rate limiter for threshold alerts
         self._combat_alerted: dict[str, float] = {}  # per-pilot combat cooldown
+        self._boost_alerted: dict[str, bool] = {}    # pilot -> boost currently flagged
         self._drone_alerted: dict[str, float] = {}   # per-pilot drone cooldown
+        self._crystal_alerted: dict[str, float] = {}  # per-pilot crystal cooldown
+        # per-pilot crystals destroyed and not yet acknowledged by a click
+        self._crystal_down: dict[str, dict] = {}
         # pilots with an open problem, awaiting an all-clear:
         self._pending_resume: set[str] = set()  # idle/drone alerted; clears on mining
         self._pending_safe: set[str] = set()    # threshold/full; clears below re-arm
@@ -2822,9 +3531,255 @@ class MainWindow(QMainWindow):
         self.engine.recalculate()
         self.refresh()
 
-    def reset_char(self, name: str):
-        self.engine.reset(name)
+    def _log_id(self, name: str) -> str:
+        """The numeric tail of a pilot's gamelog name (_91277813.txt)."""
+        for lf in self.engine.files.values():
+            if lf.character == name:
+                return lf.path.stem.rsplit("_", 1)[-1]
+        return ""
+
+    def _crit_for(self, name: str) -> dict:
+        return self.crit_counter.scan(self._log_id(name))
+
+    def clear_crystal(self, name: str):
+        """Acknowledge a reload: the app cannot see it, the pilot can."""
+        self._crystal_down.pop(name, None)
+
+    def sink_unloaded(self):
+        """The hauler row's reset button: the Orca unloaded in a station."""
+        self.engine.sink_reset()
         self.refresh()
+
+    def reset_char(self, name: str):
+        if name in (ORCA_SINK_NAME, sink_label(self.settings)):
+            # The hauler row's reset means something different: the hauler
+            # itself unloaded, so its accumulated counter zeroes -- and it
+            # must NOT be re-routed into itself (a loop, and wrong). Both
+            # name forms are checked because CharRow's menu passes whatever
+            # string it was built with -- a mismatch once leaked the sink
+            # into engine.chars as a live character.
+            self.sink_unloaded()
+            return
+        warmup = getattr(self, "_started_at", None)
+        if warmup is not None and (time.time() - warmup) < 8.0:
+            log.warning("reset for %s ignored: startup grace window", name)
+            return
+        emptied = self.engine.reset(name)
+        if emptied > 0 and name != str(self.settings.data.get("sink_pilot") or ""):
+            # A miner hold reset is a transfer to the hauler in this fleet,
+            # not a station unload: the volume does not vanish, it moves to
+            # the hauler's ore hold, which cannot see it happen in its own
+            # log. The hauler's OWN reset is different: that hold already
+            # IS the sink, so emptying it is the unload itself. (Set
+            # "sink_pilot": "" in settings.json if no one flies one.)
+            self.engine.transfer_sink_m3 += emptied
+            self.engine.transfer_sink_events += 1
+        self.refresh()
+
+    def start_mqtt_bridge(self):
+        """Start (or restart) the bridge from the current settings.
+
+        Called at startup and again when the settings dialog is accepted: a
+        broker typed in a form must take effect without relaunching the app.
+        """
+        try:
+            import mqtt_bridge
+        except ImportError:
+            return
+        if self.mqtt_reset is not None:
+            self.mqtt_reset.stop()
+            self.mqtt_reset = None
+        self._mqtt_timer.stop()
+        self.mqtt_cfg = mqtt_bridge.load_config(self.settings.data)
+        if not self.mqtt_cfg:
+            self.mqtt_cfg = None
+            log.info("mqtt: no broker configured, bridge idle")
+            return
+        try:
+            self.mqtt_reset = mqtt_bridge.ResetListener(
+                self.mqtt_cfg, self._mqtt_reset).start()
+            self.mqtt_reset_combat = mqtt_bridge.ResetListener(
+                self.mqtt_cfg, self._mqtt_reset_combat,
+                topic="eve/hold/reset_combat").start()
+            self._mqtt_timer.start(10000)
+            self._mqtt_roster = ()
+            ok, err = mqtt_bridge.publish_discovery(self.mqtt_cfg)
+            if not ok:
+                log.warning("mqtt discovery failed: %s", err)
+            self._mqtt_publish()
+            log.info("mqtt: bridge on %s (%s)",
+                     self.mqtt_cfg["host"], self.mqtt_cfg["prefix"])
+        except Exception as exc:                      # noqa: BLE001
+            log.warning("mqtt bridge not started: %s", exc)
+
+    # -- MQTT bridge to a small screen ---------------------------------------
+    def _mqtt_publish(self):
+        """Publish the fullest hold: the one that will block first.
+
+        Several pilots mine at once, and a 4-inch screen shows one gauge.
+        Publishing the maximum is a decision, not a simplification: the pilot
+        about to be full is the only one that needs attention.
+        """
+        if not self.mqtt_cfg:
+            return
+        try:
+            import mqtt_bridge
+        except ImportError:
+            return
+        best = None
+        for name, state in self.engine.chars.items():
+            if best is None or state.pct > best[1].pct:
+                best = (name, state)
+        sink_cap = float(self.settings.data.get("sink_capacity_m3")
+                         or ORCA_SINK_M3)
+        sink_name = sink_label(self.settings)
+        pilot_name = str(self.settings.data.get("sink_pilot") or "")
+        sink_char = self.engine.chars.get(pilot_name)
+        own_m3 = max(0.0, sink_char.est_m3) if sink_char else 0.0
+        sink_total = (self.engine.transfer_sink_m3 +
+                      self.engine.sink_compressed_m3 + own_m3)
+        sink_pct = (sink_total / sink_cap * 100.0
+                    if sink_cap > 0 else 0.0)
+        # The Orca can be the real blocker before any single miner is: if
+        # its residual total outranks every miner, the aggregate gauge shows
+        # the sink, because that is the hold that will stop the fleet first.
+        if best is None or sink_pct > best[1].pct:
+            best = (sink_name,
+                    type("S", (), {"pct": sink_pct})())
+            values = {
+                "pct": f"{sink_pct:.0f}",
+                "m3": f"{sink_total:.0f}",
+                "cap": f"{sink_cap:.0f}",
+                "pilot": sink_name[:40],
+                "eta": "",
+            }
+        else:
+            if best is None:
+                return
+            name, state = best
+            eta = state.eta_full_s()
+            values = {
+                "pct": f"{state.pct:.0f}",
+                "m3": f"{state.est_m3:.0f}",
+                "cap": f"{state.capacity:.0f}",
+                "pilot": name[:40],
+                "eta": "" if eta is None else f"{eta / 60.0:.0f}",
+                # Mining speed: the second question after "how full", and the
+                # one that explains the ETA. m3/min, measured over the recent
+                # window, not since the session started.
+                "rate": f"{state.mining_rate_m3_min():.0f}",
+            }
+        ok, error = mqtt_bridge.publish_hold(self.mqtt_cfg, values)
+        if not ok:
+            log.warning("mqtt publish failed: %s", error)
+
+        # One page per miner: each pilot gets its own numbers, because the
+        # aggregate answers "which hold blocks first", not "how is mine doing".
+        per = {}
+        # The hauler's accumulated transfers ride along as a pseudo-pilot:
+        # the desk panel that shows every miner's fill should also show the
+        # hold that actually blocks the fleet first.
+        per[sink_name] = {
+            "pct": f"{sink_pct:.0f}",
+            "m3": f"{sink_total:.0f}",
+            "cap": (f"{float(self.settings.data.get('sink_capacity_m3') or ORCA_SINK_M3):.0f}"),
+            "pilot": sink_name[:40],
+            "eta": "",
+            "rate": "",
+        }
+        for name, state in self.engine.chars.items():
+            if not name or name not in self.engine.chars:
+                continue
+            eta = state.eta_full_s()
+            # The numbers the desk row shows, so the screen shows the same:
+            # crit and waste from the laser analysis, a destroyed-crystal
+            # count, and how much of the tracked rock is left. A crystal or a
+            # rock that breaks is exactly the moment a miner looks up.
+            crit = self._crit_for(name)
+            crystal = self._crystal_down.get(name) or {}
+            target = getattr(state, "target", None)
+            status = state.rock_status()
+            if target and status == "ready":
+                rock = (f"{100.0 * state.rock_remaining() / max(1, target.scan_units):.1f}")
+            else:
+                rock = ""
+            # A rock breaking, an empty belt, a dead crystal -- they all look
+            # the same from the log: the rate that was running collapses to
+            # nothing. No survey needed to catch that moment, so the screen
+            # watches the collapse instead of a rock count it was never given.
+            rate_now = state.mining_rate_m3_min()
+            prev = self._mqtt_rates.get(name, 0.0)
+            self._mqtt_rates[name] = rate_now
+            stalled = "1" if (prev >= 3.0 and rate_now <= 0.5
+                              and state.pct < 97) else ""
+            per[name] = {
+                "pct": f"{state.pct:.0f}",
+                "m3": f"{state.est_m3:.0f}",
+                "cap": f"{state.capacity:.0f}",
+                "pilot": name[:40],
+                "eta": "" if eta is None else f"{eta / 60.0:.0f}",
+                "rate": f"{rate_now:.0f}",
+                "crit": f"{crit.get('rate', 0):.1f}",
+                "waste": f"{crit.get('waste', 0):.1f}",
+                "crystal": f"{crystal.get('n', 0)}",
+                "rock_broken": f"{getattr(state, 'rock_breaks', 0)}",
+                "rock": rock,
+                "stall": stalled,
+                # On screen while the client is still writing lines; the
+                # panel hides a name that went quiet and brings it back on
+                # the next log line.
+                "active": "1" if state.is_active() else "0",
+                # Combat: who is shooting, who is being shot, how hard.
+                "dps_out": f"{state.combat_dps('out', 60):.0f}",
+                "dps_in": f"{state.combat_dps('in', 60):.0f}",
+                # Engagement totals (this fight, reset after 2 min of
+                # silence): the panel shows what a wave actually cost.
+                "dmg_out": f"{state.dmg_out_total:.0f}",
+                "dmg_in": f"{state.dmg_in_total:.0f}",
+                "target": (state.combat_top("out", 60)[0] or "")[:40],
+                # Electronic warfare on this pilot: the kinds still cycling
+                # inside the window, joined with ';' for a single mqtt value.
+                "ewar": ";".join(
+                    k.replace("warp ", "").replace(" attempt", "")
+                     .replace("remote sensor dampener", "damp")
+                     .replace("sensor jam", "jam")
+                    for k, _w in state.ewar_active())[:40],
+            }
+        if per:
+            mqtt_bridge.publish_pilots(self.mqtt_cfg, per)
+            roster = tuple(sorted((n, n) for n in per))
+            if roster != self._mqtt_roster:
+                mqtt_bridge.publish_discovery(self.mqtt_cfg, roster)
+                self._mqtt_roster = roster
+                log.info("mqtt: %d pilot page(s) announced", len(roster))
+
+    def _mqtt_reset(self, payload: str):
+        """A reset came from the screen. Runs on the listener thread."""
+        target = (payload or "").strip()
+        if target.lower() in ("all", "*"):
+            emptied = self.engine.reset_all()
+        elif target:
+            emptied = self.engine.reset(target)
+        else:
+            return
+        if (emptied and emptied > 0 and
+                target != str(self.settings.data.get("sink_pilot") or "")):
+            # Same fleet rule as the desktop button: an emptied miner hold
+            # went somewhere, and in this fleet "somewhere" is the hauler.
+            # The hauler's own reset is the unload, not a transfer in.
+            self.engine.transfer_sink_m3 += emptied
+            self.engine.transfer_sink_events += 1
+        log.info("mqtt: hold reset for %s", target or "?")
+        self._mqtt_publish()
+
+    def _mqtt_reset_combat(self, payload: str):
+        """The screen's RESET on the combat page: zero the fight. The live
+        rings are already self-expiring, so this clears the counters that
+        otherwise outlive the window: crit/waste and the break tallies.
+        Runs on the listener thread."""
+        cleared = self.engine.reset_combat()
+        log.info("mqtt: combat reset (%d break counter(s))", cleared)
+        self._mqtt_publish()
 
     def _rock_alert(self, c):
         """Soft, local-only warning that a rock is about to run dry (D6).
@@ -2872,6 +3827,68 @@ class MainWindow(QMainWindow):
             self.engine.calibrate(name, val)
             self.refresh()
 
+    HAULER_SHIPS = {"Orca", "Porpoise", "Rorqual", "Bowhead"}
+
+    def toggle_mode(self):
+        """Combat <-> mining: the same rows, re-labelled and re-fed. The
+        engine keeps running in the background either way."""
+        self.view_mode = "combat" if self.view_mode == "mining" else "mining"
+        self.mode_btn.setText("⛏ Mining" if self.view_mode == "combat"
+                              else "⚔ Combat")
+        # force the rows to rebuild with the other mode's widgets
+        for name in list(self.rows):
+            frame, _ = self.rows.pop(name)
+            frame.setParent(None)
+            frame.deleteLater()
+        self._applied_order = None
+        self.refresh()
+
+    def ship_char(self, name: str):
+        """Bind a ship profile: its ore hold size becomes the capacity, and
+        the ship kind decides the compression semantics (a hauler keeps
+        compressed ore in hold; a miner unloads). Persisted per character."""
+        c = self.engine.char(name)
+        names = [ship for ship, *_ in SHIP_ORE_HOLDS] + ["(none)"]
+        ship, ok = QInputDialog.getItem(
+            self, "Set ship", f"Ship flown by {self.disp(name)}:",
+            names, 0, False)
+        if not ok or ship == "(none)":
+            return
+        entry = next((e for e in SHIP_ORE_HOLDS if e[0] == ship), None)
+        if not entry:
+            return
+        _, base, bonus = entry
+        levels = self._ask_bonus_levels(name, bonus)
+        if levels is None:
+            return
+        self.engine.set_ship(name, ship, round(ship_hold(base, bonus, levels), 1))
+        # The engine's hauler semantics key on sink_pilot; sync it when the
+        # chosen ship IS a hauler (only one hauler per fleet makes sense).
+        if ship in self.HAULER_SHIPS:
+            self.settings.data["sink_pilot"] = name
+            self.settings.save()
+        self.engine.sink_pilot = str(self.settings.data.get("sink_pilot") or "")
+        self.refresh()
+
+    def _ask_bonus_levels(self, name: str, bonus: list) -> dict | None:
+        """Ask the skill levels that grow this hold; None if cancelled.
+
+        The ore hold is not a property of the hull alone -- the Mackinaw's
+        is base * (1 + 5%/Mining Barge + 2.5%/Exhumers), so binding a profile
+        without them would set a capacity the ship left dock with. Levels
+        default to V, which is what the table used to assume silently.
+        """
+        levels: dict[str, int] = {}
+        for skill, _rate in bonus:
+            default = 5
+            val, ok = QInputDialog.getInt(
+                self, "Ore hold",
+                f"{skill} level for {self.disp(name)}", default, 0, 5, 1)
+            if not ok:
+                return None
+            levels[skill] = val
+        return levels
+
     def capacity_char(self, name: str):
         c = self.engine.char(name)
         val, ok = QInputDialog.getDouble(
@@ -2893,7 +3910,8 @@ class MainWindow(QMainWindow):
         est_round = int(round(c.est_m3 / 500.0) * 500)   # tidy number
         options = []
         if target > c.capacity + 1:
-            ship = next((n for n, b, a, _ in SHIP_ORE_HOLDS if a == target), "")
+            ship = next((n for n, b, bonus in SHIP_ORE_HOLDS
+                         if abs(ship_hold_at_v(b, bonus) - target) < 1), "")
             options.append((f"{target:,.0f} m³  ({ship} max skill)",
                             float(target)))
         options.append((f"{est_round:,} m³  (current estimate)",
@@ -2993,10 +4011,13 @@ class MainWindow(QMainWindow):
                 self.settings["compressed_leaves_hold"])
             self.engine.combat_enabled = bool(
                 self.settings["combat_alert_enabled"])
+            self.engine.sink_pilot = str(
+                self.settings.data.get("sink_pilot") or "")
             self.engine.drone_enabled = bool(
                 self.settings["drone_alert_enabled"])
             self.engine.ledger_enabled = bool(
                 self.settings["ledger_enabled"])
+            self.start_mqtt_bridge()
             self.apply_on_top()
             self.show()
             self.refresh()
@@ -3115,6 +4136,44 @@ class MainWindow(QMainWindow):
             u.check_async()
 
     # -- time-in-state accounting -----------------------------------------------
+    # pilot -> boost chip latched DOWN (cleared when bursts return)
+    _boost_down: dict[str, bool] = {}
+
+    def _check_boost_alert(self) -> None:
+        """Watch the fleet boosters: a charge-run-out line or a silent ring
+        is worth one alert, re-armed the moment bursts start flowing again.
+
+        Only pilots with a boost ring count as boosters - a miner who never
+        ran bursts can't go dark. Rate-limited by allclear re-arm, not a
+        cooldown timer, so a flapping module can't spam.
+        """
+        if not self.settings.data.get("boost_alert_enabled", True):
+            return
+        active = [c for c in self.engine.chars.values() if c.boost_events]
+        if not active:
+            self._boost_alerted.clear()
+            return
+        for c in active:
+            state, recips = c.boost_state()
+            flagged = self._boost_alerted.get(c.name, False)
+            if state == "expired" and not flagged:
+                self._boost_alerted[c.name] = True
+                self.request_alert(
+                    f"⚡ {self.disp(c.name)} - fleet boost DOWN: burst "
+                    f"charges ran out (reach was {recips})")
+            elif state == "boosting" and flagged:
+                # all-clear: bursts flow again; clears the flag silently
+                self._boost_alerted[c.name] = False
+        # Mirror the crystal chip's persistence: a pilot whose boost went
+        # down keeps the orange chip on his row until bursts return -- the
+        # ring alone fades in 2 minutes, which is easy to miss.
+        for c in active:
+            state, _ = c.boost_state()
+            if state == "expired":
+                self._boost_down[c.name] = True
+            elif state == "boosting":
+                self._boost_down.pop(c.name, None)
+
     def _accrue_activity(self, is_closed) -> None:
         """Add the elapsed wall-clock since the last tick to each tracked
         pilot's current-state bucket for today (UTC). State priority:
@@ -3193,6 +4252,15 @@ class MainWindow(QMainWindow):
                     self.notifier.alert(
                         f"🚨 {ev.character} UNDER ATTACK - {ev.attacker}",
                         f"{ev.kind}\n{body}", payload)
+            if (isinstance(ev, BoostEvent) and ev.recipients == 0 and
+                    self.settings.data.get("boost_alert_enabled", True) and
+                    not self._boost_alerted.get(ev.character, False) and
+                    ev.character in self.engine.chars and
+                    now_utc - ts_to_epoch(ev.ts) < 120):
+                self._boost_alerted[ev.character] = True
+                self.request_alert(
+                    f"⚡ {self.disp(ev.character)} - boost burst out of "
+                    f"charges ({ev.module})")
             # mining drone stopped (asteroid depleted); debounced so a whole
             # flight returning on a dry rock is one alert. Tracked miners only.
             if (isinstance(ev, DroneStopEvent) and
@@ -3207,6 +4275,29 @@ class MainWindow(QMainWindow):
                     self.request_alert(
                         f"🛑 {ev.character} - {what} stopped "
                         f"(asteroid depleted)")
+            # A crystal broke: the laser is offline until you reload one and
+            # reactivate the module. 30 s per-pilot cooldown so both lasers
+            # dying together is one ping, not two.
+            if (isinstance(ev, CrystalBrokenEvent) and
+                    ev.character in self.engine.chars and
+                    now_utc - ts_to_epoch(ev.ts) < 120):
+                # Remember it on the row: the log never says when the crystal
+                # is loaded again, so the count stays up until the pilot
+                # clicks it away (both lasers dying shows as 2).
+                c = self.engine.char(ev.character)
+                c.crystal_breaks = getattr(c, "crystal_breaks", 0) + 1
+                d = self._crystal_down.setdefault(
+                    ev.character, {"n": c.crystal_breaks, "ts": ev.ts,
+                                   "crystal": ev.crystal})
+                d["n"] = c.crystal_breaks
+                d["ts"] = ev.ts
+                d["crystal"] = ev.crystal
+                if now_utc - self._crystal_alerted.get(ev.character, 0.0) >= 30:
+                    self._crystal_alerted[ev.character] = now_utc
+                    self.notify(
+                        f"💎 {self.disp(ev.character)} - crystal destroyed",
+                        f"{ev.module}: {ev.crystal}\n"
+                        f"Reload a crystal and reactivate the module.")
             if isinstance(ev, HoldFullEvent):
                 c = self.engine.char(ev.character)
                 if not c.notified:
@@ -3265,6 +4356,7 @@ class MainWindow(QMainWindow):
                     self._pending_resume.add(c.name)
                     self.request_alert(
                         f"⏸ {c.name} - no ore ticks for {int(gap // 60)} min")
+        self._check_boost_alert()
         self._accrue_activity(is_closed)
         self._flush_alert()          # send any alert the rate limiter held back
         self._check_downtime_close()
@@ -3369,17 +4461,150 @@ class MainWindow(QMainWindow):
                 arm = "idle"
             else:
                 arm = "standby"
-            row.lbl.setText(self.disp(c.name))
-            row.update_state(c.est_m3, c.capacity, c.eta_full_s(), arm)
+            ship_tag = f" · {c.ship}" if getattr(c, "ship", "") else ""
+            row.lbl.setText(self.disp(c.name) + ship_tag)
+            if self.view_mode == "combat":
+                row.chip.setText(f"{self._fleet_dps(c):,.0f}/s")
+            row.update_state(c.est_m3, c.capacity, c.eta_full_s(), arm,
+                             self._crit_for(c.name),
+                             self._crystal_down.get(c.name))
             row.update_rock(c.target, c.rock_remaining(), c.rock_eta_s(),
                             self.disp(c.name), c.rock_status(),
                             c.mining_ore())
+            row.update_combat(c.combat_dps, c.combat_top,
+                              c.combat_under_fire)
+            bstate, brecips = c.boost_state()
+            if self._boost_down.get(c.name):
+                # latched DOWN: keep the chip orange until bursts return
+                bstate = "expired"
+            row.update_boost(bstate, brecips)
+            row.set_mode(self.view_mode)
+            if self.view_mode == "combat":
+                self._feed_combat_row(row, c)
+                # update_state (mining feed) re-enables the mining widgets;
+                # enforce combat visibility AFTER all feeds have run.
+                row.mine_visible(False)
             self._rock_alert(c)
+        self._update_sink_row()
         if reorder:
             self._applied_order = wanted
+        self._update_combat_strip()
+
+    def _update_sink_row(self):
+        """The hauler row mirrors the engine's transfer total.
+
+        Capacity comes from settings (fleet ships differ); pct reuses the
+        hold gauge so the red-line meaning (this hold blocks the fleet)
+        carries over unchanged.
+        """
+        cap = float(self.settings.data.get("sink_capacity_m3")
+                    or ORCA_SINK_M3)
+        raw = self.engine.transfer_sink_m3
+        comp = self.engine.sink_compressed_m3
+        # The Orca also MINES (drones/lasers): its own mined ore fills the
+        # same physical hold as the transferred stacks. Three volumes, one
+        # hold: own-mined (the pilot's CharacterState) + transferred raw +
+        # in-place compressed.
+        own_m3 = 0.0
+        sink_char = self.engine.chars.get(str(self.settings.data.get(
+            "sink_pilot") or ""))
+        if sink_char:
+            own_m3 = max(0.0, sink_char.est_m3)
+        physical = raw + comp + own_m3
+        pct = (physical / cap * 100.0) if cap > 0 else 0.0
+        # gauge reads the physical hold: all three stacks share the space
+        self.sink_row.update_state(physical, cap, None)
+        # update_state writes the generic "~N/cap m³"; the stacked view is the
+        # interesting one for the hauler, so it wins as the displayed text.
+        self.sink_row.amount.setText(
+            f"raw {raw:,.0f} + comp {comp:,.0f} + own {own_m3:,.0f} "
+            f"/ {cap:,.0f} m³")
+        sub = (f"{self.engine.transfer_sink_events} transfer"
+               f"{'s' if self.engine.transfer_sink_events != 1 else ''}"
+               f" · raw→comp by compression")
+        self.sink_row.lbl.setText(f"{sink_label(self.settings)} · {sub}")
+        self.sink_frame.setVisible(raw + comp > 0 or pct > 0)
+
+    def _fleet_dps(self, c):
+        """A pilot's outgoing dps over 60 s - the combat chip's body."""
+        return c.combat_dps("out", 60)
+
+    def _feed_combat_row(self, row, c):
+        """Combat-view feed for one pilot's row.
+
+        Same contract as the mining rows: read the ring, scale the bars.
+        Bars scale against the FLEET's loudest output this tick so the
+        loudest pilot's bar is full, not a fixed scale - relative bars are
+        what makes 'who is slacking' legible.
+        """
+        dps_out = c.combat_dps("out", 60)
+        dps_in = c.combat_dps("in", 60)
+        now = time.time()
+        # fleet max, this tick: the bar's 100 %
+        maxes = [cc.combat_dps("out", 60) for cc in self.engine.chars.values()]
+        top = max(maxes) or 1.0
+        # out bar scaled vs the fleet's loudest; the incoming bar vs a fixed
+        # 500 dps ceiling (an incoming spike over that is a real emergency)
+        row.cb_bar.setValue(int(min(1.0, dps_out / top) * 1000))
+        row.cb_in_bar.setValue(int(min(1.0, dps_in / 500.0) * 1000))
+        who, amt = c.combat_top("out", 60)
+        who_in, amt_in = c.combat_top("in", 60)
+        t_out = f"{who} ({amt:,})" if who else "—"
+        t_in = f"{who_in}" if who_in else "—"
+        fight = c.fight_summary()
+        dealt = fmt_dmg(fight["out"])
+        taken = fmt_dmg(fight["in"])
+        row.cb_label.setText(
+            f"→ {dps_out:,.0f} dps to {t_out} · ← {dps_in:,.0f} dps from {t_in}"
+            f"\n⚔ dealt {dealt} · taken {taken}"
+            f"  ({int(fight['seconds'])} s)")
+        row.cb_label.setVisible(True)
+
+    def _update_combat_strip(self):
+        """The header strip: what the fleet is shooting and being shot by.
+
+        Aggregated across every tracked pilot so one line can answer "are we
+        in a fight, and who started it" without scanning twelve rows. Hidden
+        entirely when no pilot has combat inside the window -- an empty strip
+        reads more honestly than a zeroed gauge.
+        """
+        now = time.time()
+        in_dps = out_dps = 0.0
+        attackers: dict[str, int] = {}
+        pvp = False
+        for c in self.engine.chars.values():
+            in_dps += c.combat_dps("in", 60)
+            out_dps += c.combat_dps("out", 60)
+            for ep, d, amt, who in c.combat_events:
+                if d != "in" or now - ep > 60:
+                    continue
+                attackers[who] = attackers.get(who, 0) + amt
+                if PLAYER_ATTACKER_RE.search(who):
+                    pvp = True
+        if in_dps < 1 and out_dps < 1:
+            if self.combat_strip.isVisible():
+                self.combat_strip.setVisible(False)
+            return
+        top = max(attackers.items(), key=lambda kv: kv[1]) if attackers \
+            else ("", 0)
+        text = (f"⚔ fleet combat — in {in_dps:.0f} dps · "
+                f"out {out_dps:.0f} dps")
+        if top[0]:
+            text += f" — top {top[0]} ({top[1]:,})"
+        self.combat_strip.setText(text)
+        prop = "pvp" if pvp else "npc"
+        self.combat_strip.setProperty("fired", "true" if pvp else "false")
+        self.combat_strip.setToolTip(
+            "Fleet-wide combat over the last 60 s, from every character's "
+            "gamelog. " + ("PLAYER FIRE -- check the rows and the log. "
+                           if pvp else "NPC damage only."))
+        f = self.combat_strip.font()
+        f.setBold(pvp)
+        self.combat_strip.setFont(f)
+        self.combat_strip.setVisible(True)
 
         # who fills up first at current mining rates?
-        etas = [(c.eta_full_s(), c) for c in chars]
+        etas = [(c.eta_full_s(), c) for c in self.engine.chars.values()]
         etas = [(e, c) for e, c in etas if e is not None and e > 0]
         first_full = min(etas, key=lambda t: t[0]) if etas else None
 
@@ -3397,7 +4622,7 @@ class MainWindow(QMainWindow):
         if s["unmatched_mining"]:
             parts.append(f"⚠ {s['unmatched_mining']} unrecognized mining "
                          f"lines - see debug.log")
-        if not chars:
+        if not self.engine.chars:
             parts.append("No mining activity seen yet - characters appear "
                          "automatically once their gamelogs show mining.")
         self.status.setText("\n".join(parts))
@@ -3437,6 +4662,23 @@ def main():
              ", ".join(str(p) for p in sde_paths)
              if sde_paths else "none; using built-in volumes")
     set_app_user_model_id()   # stable taskbar identity, before any window
+
+    # Single instance: a second copy shows a second tray icon and a second
+    # window reading the same gamelogs, and the two fight over the ledger.
+    # Whatever respawns us (a watchdog, a session that lost count), the
+    # second copy must defer to the first and exit quietly. QLocalServer's
+    # socket path follows each session's TMPDIR, so two launches from
+    # different shells never saw each other's lock -- an flock on a fixed
+    # path is the same for everyone.
+    import fcntl
+    lock_file = open("/tmp/ore-hold-watcher.lock", "w")
+    try:
+        fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        log.info("another instance is running - exiting")
+        sys.exit(0)
+    log.info("instance lock acquired")
+
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
     app.setApplicationName(APP_NAME)

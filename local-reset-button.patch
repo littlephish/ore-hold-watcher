@@ -1,0 +1,132 @@
+diff --git a/app.py b/app.py
+index 9a9ead2..7018cdf 100644
+--- a/app.py
++++ b/app.py
+@@ -44,7 +44,8 @@ from PySide6.QtWidgets import (QApplication, QComboBox, QDialog,
+                                QVBoxLayout, QWidget, QCheckBox)
+ 
+ from engine import (Engine, MiningEvent, HoldFullEvent, UnknownOreEvent,
+-                    CombatEvent, DroneStopEvent, fastest_rock, ts_to_epoch)
++                    CombatEvent, DroneStopEvent, CrystalBrokenEvent,
++                    fastest_rock, ts_to_epoch)
+ from scan import parse_scan
+ from sde import update_catalog
+ 
+@@ -1202,6 +1203,23 @@ class CharRow(QWidget):
+         self.bar.setRange(0, 1000)
+         self.bar.setTextVisible(False)
+         self.bar.setFixedHeight(8)
++        # Reset button, right of the fill bar. The engine can only detect a
++        # hold emptying when the pilot compresses or the client closes; ore
++        # traded to an Orca leaves no volume anywhere in the gamelog, so the
++        # one-click reset has to live next to the gauge it zeroes.
++        self.btn_reset = QPushButton("\u21ba")
++        self.btn_reset.setFixedSize(18, 18)
++        self.btn_reset.setFlat(True)
++        self.btn_reset.setCursor(Qt.CursorShape.PointingHandCursor)
++        self.btn_reset.setToolTip(
++            "Reset (hold emptied) \u2014 zero this pilot's estimated fill, "
++            "without touching the others")
++        self.btn_reset.setStyleSheet(
++            "QPushButton { border: none; padding: 0; color: #949ba4; "
++            "font-size: 13px; background: transparent; } "
++            "QPushButton:hover { color: #ffffff; }")
++        self.btn_reset.clicked.connect(
++            lambda: self.main.reset_char(self.name))
+ 
+         top = QHBoxLayout()
+         top.setContentsMargins(0, 0, 0, 0)
+@@ -1217,7 +1235,12 @@ class CharRow(QWidget):
+         lay.setContentsMargins(10, 8, 10, 8)
+         lay.setSpacing(4)
+         lay.addLayout(top)
+-        lay.addWidget(self.bar)
++        bar_row = QHBoxLayout()
++        bar_row.setContentsMargins(0, 0, 0, 0)
++        bar_row.setSpacing(6)
++        bar_row.addWidget(self.bar, 1)
++        bar_row.addWidget(self.btn_reset, 0)
++        lay.addLayout(bar_row)
+         # Rock countdown: the row's answer to the tray gauge's inner ring.
+         # Same blue, same anchor as the fill bar above it, opposite direction -
+         # it starts full when the scan lands and drains back to the left edge.
+@@ -2611,6 +2634,7 @@ class MainWindow(QMainWindow):
+         self._last_alert_ts = 0.0     # rate limiter for threshold alerts
+         self._combat_alerted: dict[str, float] = {}  # per-pilot combat cooldown
+         self._drone_alerted: dict[str, float] = {}   # per-pilot drone cooldown
++        self._crystal_alerted: dict[str, float] = {}  # per-pilot crystal cooldown
+         # pilots with an open problem, awaiting an all-clear:
+         self._pending_resume: set[str] = set()  # idle/drone alerted; clears on mining
+         self._pending_safe: set[str] = set()    # threshold/full; clears below re-arm
+@@ -3207,6 +3231,18 @@ class MainWindow(QMainWindow):
+                     self.request_alert(
+                         f"🛑 {ev.character} - {what} stopped "
+                         f"(asteroid depleted)")
++            # A crystal broke: the laser is offline until you reload one and
++            # reactivate the module. 30 s per-pilot cooldown so both lasers
++            # dying together is one ping, not two.
++            if (isinstance(ev, CrystalBrokenEvent) and
++                    ev.character in self.engine.chars and
++                    now_utc - ts_to_epoch(ev.ts) < 120):
++                if now_utc - self._crystal_alerted.get(ev.character, 0.0) >= 30:
++                    self._crystal_alerted[ev.character] = now_utc
++                    self.notify(
++                        f"💎 {self.disp(ev.character)} - crystal destroyed",
++                        f"{ev.module}: {ev.crystal}\n"
++                        f"Reload a crystal and reactivate the module.")
+             if isinstance(ev, HoldFullEvent):
+                 c = self.engine.char(ev.character)
+                 if not c.notified:
+diff --git a/engine.py b/engine.py
+index 222bf2a..7a5ee68 100644
+--- a/engine.py
++++ b/engine.py
+@@ -166,6 +166,17 @@ DRONE_STOP_RE = re.compile(
+     r"^(?P<module>.+?)\s+deactivates as it finds the resource",
+     re.IGNORECASE)
+ 
++# --- crystal destroyed (volatility) ---
++# "Modulated Strip Miner II deactivates due to the destruction of the
++#  Ubiquitous Moon Mining Crystal Type A II it was fitted with."
++# The only observed signal that a crystal is gone: the client shows no wear
++# and no warning, and the module stays offline until a crystal is reloaded
++# and the module reactivated. Verified against 2026.12.08-09 logs.
++CRYSTAL_BROKEN_RE = re.compile(
++    r"^(?P<module>.+?)\s+deactivates due to the destruction of the\s+"
++    r"(?P<crystal>.+?)\s+it was fitted with",
++    re.IGNORECASE)
++
+ # --- combat (being attacked) ---
+ # Incoming damage after tag-strip: "287 from Attacker - Smashes"
+ COMBAT_DMG_RE = re.compile(
+@@ -218,6 +229,14 @@ class DroneStopEvent:
+     module: str = ""         # what shut off: "Mining Drone I", "ORE Ice Harvester"
+ 
+ 
++@dataclass
++class CrystalBrokenEvent:
++    character: str
++    ts: str
++    module: str = ""         # "Modulated Strip Miner II"
++    crystal: str = ""        # "Ubiquitous Moon Mining Crystal Type A II"
++
++
+ @dataclass
+ class CombatEvent:
+     character: str
+@@ -1238,6 +1257,15 @@ class Engine:
+         low = msg.lower()
+         if channel == "notify" and any(k in low for k in HOLD_FULL_MARKERS):
+             return HoldFullEvent(character=character, ts=m.group("ts"))
++        # Before the drone branch: a crystal break matters even when drone
++        # alerts are switched off.
++        if channel == "notify":
++            xm = CRYSTAL_BROKEN_RE.search(msg)
++            if xm:
++                return CrystalBrokenEvent(
++                    character=character, ts=m.group("ts"),
++                    module=xm.group("module").strip(),
++                    crystal=xm.group("crystal").strip())
+         if channel == "notify" and self.drone_enabled:
+             dm = DRONE_STOP_RE.search(msg)
+             if dm:
